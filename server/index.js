@@ -23,9 +23,10 @@ async function readJson(req, limit = 16384) {
   try { return JSON.parse(data || '{}'); } catch { throw Object.assign(new Error('bad_json'), { code: 400 }); }
 }
 import { AGENCIES, byId } from './agencies.js';
-import { getFeed, feedStatus, vehiclesOf, arrivalsAt, tripDelays, routeStyle, modeOf, tripUpdateOf, tripStops } from './realtime.js';
+import { getFeed, feedStatus, arrivalsAt, tripDelays, routeStyle, modeOf, tripUpdateOf, tripStops } from './realtime.js';
 import { store, loadStatic, staticStatus, searchStops, stopsNear, stopsInBbox, shapeOf, routeShapes } from './static.js';
-import { goKey, goGet, goStatus, goVehicles, goArrivals, goUnionDepartures, goAlerts, goFares } from './go.js';
+import { goKey, goGet, goStatus, goArrivals, goUnionDepartures, goAlerts, goFares } from './go.js';
+import { vehiclesAnswer } from './vehicles.js';
 
 const PORT = +process.env.PORT || 8821;
 const HOST = process.env.HOST || '127.0.0.1';
@@ -37,8 +38,9 @@ const NO_CACHE = /(\.html|\.webmanifest|\/sw\.js)$/;
 const now = () => Math.floor(Date.now() / 1000);
 const handleSeoGuide = await createSeoGuide();
 
+const wantsGzip = req => /\bgzip\b/.test(req?.headers['accept-encoding'] || '');
 function compress(req, headers, buf) {
-  if (buf.length > 1024 && /\bgzip\b/.test(req?.headers['accept-encoding'] || '')) {
+  if (buf.length > 1024 && wantsGzip(req)) {
     headers['content-encoding'] = 'gzip'; headers.vary = 'accept-encoding';
     return zlib.gzipSync(buf);
   }
@@ -68,23 +70,10 @@ async function apiStatus() {
   };
 }
 
-async function apiVehicles(q, bboxStr) {
-  const list = await Promise.all(pickAgencies(q).map(async a => {
-    if (a.goApi) {
-      if (!goKey()) return [];
-      try { return await goVehicles(store[a.id]); } catch { return []; }
-    }
-    // 延误来自 TripUpdates，最多等 1.5 秒，拿不到就显示灰色
-    const [s, tu] = await Promise.all([getFeed(a, 'vehicles'), a.tripUpdatesUrl ? getFeed(a, 'tripUpdates', 1500) : null]);
-    return vehiclesOf(a, s, store[a.id], tripDelays(tu));
-  }));
-  let vehicles = list.flat();
-  const b = (bboxStr || '').split(',').map(Number);
-  if (b.length === 4 && b.every(Number.isFinite)) {
-    const [w, so, e, n] = b, dx = (e - w) * 0.2, dy = (n - so) * 0.2;
-    vehicles = vehicles.filter(v => v.lon >= w - dx && v.lon <= e + dx && v.lat >= so - dy && v.lat <= n + dy);
-  }
-  return { now: now(), vehicles };
+async function sendVehicles(req, res, q) {
+  const { headers, body } = await vehiclesAnswer(pickAgencies(q.get('agencies')), q.get('bbox'), wantsGzip(req));
+  res.writeHead(200, headers);
+  res.end(body);
 }
 
 async function apiArrivals(agencyId, stopId, { limit = 20, maxWaitMs = 30000 } = {}) {
@@ -294,7 +283,7 @@ async function handleApi(url, res, req) {
     if (limited('geo')) return;
     try { return send(res, 200, await geocode(text)); } catch (e) { return send(res, 502, { error: e.message }); }
   }
-  if (p === '/api/vehicles') return send(res, 200, await apiVehicles(q.get('agencies'), q.get('bbox')));
+  if (p === '/api/vehicles') return await sendVehicles(req, res, q);
   if (p === '/api/stops/near') {
     const lat = +q.get('lat'), lon = +q.get('lon');
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return send(res, 400, { error: 'lat/lon required' });
