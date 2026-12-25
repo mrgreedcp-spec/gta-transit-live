@@ -854,9 +854,9 @@ function closeFeedback() {
   m.hidden = true; document.activeElement?.blur?.();
   syncBack();
 }
-// 当前缓存的 App 版本（gta-shell-vNN 里最大的那个）
+// 当前缓存的 App 版本（gta-shell-vNN-构建号 里最大的 vNN）
 async function appVer() {
-  try { return (await caches.keys()).map(k => /^gta-shell-(v\d+)$/.exec(k)?.[1]).filter(Boolean).sort((a, b) => +b.slice(1) - +a.slice(1))[0] || ''; }
+  try { return (await caches.keys()).map(k => /^gta-shell-(v\d+)/.exec(k)?.[1]).filter(Boolean).sort((a, b) => +b.slice(1) - +a.slice(1))[0] || ''; }
   catch { return ''; }
 }
 on('#fbBtn', 'onclick', openFeedback);
