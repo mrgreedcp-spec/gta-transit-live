@@ -14,6 +14,7 @@ import { accountsOn, accountsWanted, accountsWhyOff, startAccounts, sessionCooki
 import { feedbackOn, loadFeedback, addFeedback, feedbackList } from './feedback.js';
 import { logout, changePassword, getFavs, setFavs, isAdmin, renameUser, adminList, adminResetPassword, normalizeName } from './accounts.js';
 import { startGrowth, growthStats, adminAsset } from './growth.js';
+import { createFiles } from './files.js';
 import { createSeoGuide, markPrivateResponse, handleLivePage } from './seo-guide.js';
 
 async function readJson(req, limit = 16384) {
@@ -30,10 +31,7 @@ import { goKey, goGet, goStatus, goVehicles, goArrivals, goUnionDepartures, goAl
 const PORT = +process.env.PORT || 8821;
 const HOST = process.env.HOST || '127.0.0.1';
 const ROOT = path.resolve(import.meta.dirname, '..');
-const STATIC_DIRS = { '/leaflet/': path.join(ROOT, 'node_modules/leaflet/dist'), '/': path.join(ROOT, 'public') };
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml',
-  '.webmanifest': 'application/manifest+json', '.json': 'application/json', '.ico': 'image/x-icon' };
-const NO_CACHE = /(\.html|\.webmanifest|\/sw\.js)$/;
+const serveFile = await createFiles(ROOT);
 const now = () => Math.floor(Date.now() / 1000);
 const handleSeoGuide = await createSeoGuide();
 
@@ -364,24 +362,6 @@ async function handleNotify(req, res) {
     if (!body) return send(res, 400, { error: 'body_required' });
     return send(res, 200, await notifyAll({ title: String(b.title || '通勤提醒').slice(0, 60), body, tag: String(b.tag || 'notify').slice(0, 40), key: String(b.key || '').slice(0, 80) }));
   } catch (e) { return send(res, e.code || 500, { error: e.message }); }
-}
-
-async function serveFile(url, res) {
-  for (const [prefix, dir] of Object.entries(STATIC_DIRS)) {
-    if (!url.pathname.startsWith(prefix)) continue;
-    let rel = decodeURIComponent(url.pathname.slice(prefix.length)) || 'index.html';
-    const file = path.join(dir, rel);
-    if (file !== dir && !file.startsWith(dir + path.sep)) break;
-    try {
-      const raw = await readFile(file);
-      const type = MIME[path.extname(file)] || 'application/octet-stream';
-      const headers = { 'content-type': type, ...(NO_CACHE.test(file) ? { 'cache-control': 'no-cache' } : {}) };
-      const buf = /text|javascript|json/.test(type) ? compress(res.req, headers, raw) : raw;
-      res.writeHead(200, headers);
-      return res.end(buf);
-    } catch { /* try next */ }
-  }
-  res.writeHead(404); res.end('not found');
 }
 
 // 增长仪表盘页面：文件在仓库 admin/ 目录，只给管理员；其他人和不存在的路径一样 404
