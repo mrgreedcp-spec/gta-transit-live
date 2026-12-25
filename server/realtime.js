@@ -1,12 +1,12 @@
 import GtfsRt from 'gtfs-realtime-bindings';
 import { AGENCIES } from './agencies.js';
-import { fetchBuffer, errMsg, waitFor, DEAD_MS } from './fetch.js';
+import { fetchBuffer, errMsg, waitFor, DEAD_MS, AHEAD_MS, SOFT_MS, EARLY_MS } from './fetch.js';
 
 const { FeedMessage } = GtfsRt.transit_realtime;
 const TTL_MS = 15000;
 const num = v => v == null ? null : (typeof v === 'object' ? (v.toNumber ? v.toNumber() : Number(v)) : Number(v));
 
-// cache[agencyId][kind] = { feed, feedTs, fetchedAt, error, errorAt, inflight, startedAt, stopIndex }
+// cache[agencyId][kind] = { feed, feedTs, fetchedAt, error, errorAt, inflight, startedAt, soft, early, timer, stopIndex }
 const cache = {};
 
 function slot(id, kind) {
@@ -17,15 +17,14 @@ function slot(id, kind) {
 function urlFor(a, kind) { return kind === 'vehicles' ? a.vehiclesUrl : a.tripUpdatesUrl; }
 
 // 返回最近一次成功的 feed（过期则先拉一次）。失败时保留旧数据并记录错误。
-// strict（推送提醒用）：每次都等满 maxWaitMs，不管这个源刚才是否失败过。
+// strict（推送提醒用）：每次都等满 maxWaitMs，不管这个源刚才是否失败过；不排提前刷新，也不用超过 15 秒的旧数据。
 export async function getFeed(a, kind, maxWaitMs = 4000, { strict = false } = {}) {
   const s = slot(a.id, kind);
   const url = urlFor(a, kind);
   if (!a.enabled || !url) return s;
-  const fresh = Date.now() - Math.max(s.fetchedAt, s.errorAt) < TTL_MS;
-  if (fresh) return s;
-  if (!s.inflight) {
-    s.startedAt = Date.now();
+  const fresh = Date.now() - Math.max(s.fetchedAt, s.errorAt) < TTL_MS + (strict ? 0 : s.early || 0);
+  const start = (soft, early = 0) => {
+    s.startedAt = Date.now(); s.soft = soft; s.early = early;
     s.inflight = (async () => {
       try {
         const buf = await fetchBuffer(url, kind === 'tripUpdates' ? 30000 : 12000);
@@ -44,10 +43,19 @@ export async function getFeed(a, kind, maxWaitMs = 4000, { strict = false } = {}
         s.inflight = null;
       }
     })();
+  };
+  const mine = !fresh && !s.inflight;
+  if (mine) start(!strict && !!s.timer);
+  // 这次请求自己发起了刷新：原来的定时作废，从现在重新算
+  if (!strict && (mine || !s.timer)) {
+    clearTimeout(s.timer);
+    s.timer = setTimeout(() => { s.timer = null; if (!s.inflight && Date.now() - Math.max(s.startedAt, s.errorAt) >= TTL_MS) start(true, EARLY_MS); }, AHEAD_MS).unref();
   }
+  if (fresh) return s;
   // 慢源（如连不通的 TTC）最多等 4 秒，先返回已有数据，不拖慢整体。
   if (!strict) {
     if (s.error && Date.now() - s.errorAt < DEAD_MS) return s;
+    if (s.soft && Date.now() - s.fetchedAt < SOFT_MS) return s;
     maxWaitMs -= Date.now() - s.startedAt;
   }
   await waitFor(s.inflight, maxWaitMs);
