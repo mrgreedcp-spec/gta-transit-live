@@ -8,7 +8,7 @@
 //   acct:data:<uid>   = { favs:[...], rev, rules:[...], digest }   首次写入时才创建
 //   acct:seen / acct:dau：活跃度（由 growth.js 维护）
 import crypto from 'node:crypto';
-import { kvGet, kvSet, kvDel } from './kv.js';
+import { kvGet, kvMGet, kvSet, kvDel } from './kv.js';
 
 export const MAX_USERS = Math.max(1, +process.env.MAX_USERS || 50);
 const MAX_SESSIONS = 10, SESSION_S = 180 * 24 * 3600, MAX_FAVS = 100;
@@ -86,13 +86,13 @@ export async function initAccounts(attempt = 0) {
   try {
     const ids = (await kvGet('acct:index')) || [];
     const us = new Map(), ds = new Map();
-    for (const id of ids) {
-      const u = await kvGet('acct:user:' + id);
-      if (!u) continue;
+    const vals = await kvMGet(ids.flatMap(id => ['acct:user:' + id, 'acct:data:' + id]));   // 批量读：逐个读时每个 key 都要等一次往返
+    ids.forEach((id, i) => {
+      const u = vals[2 * i], d = vals[2 * i + 1];
+      if (!u) return;
       us.set(id, u);
-      const d = await kvGet('acct:data:' + id);
       if (d) ds.set(id, d);
-    }
+    });
     users.clear(); byName.clear(); datas.clear();
     for (const [id, u] of us) { users.set(id, u); byName.set(u.name, id); }
     for (const [id, d] of ds) datas.set(id, d);
