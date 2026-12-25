@@ -21,6 +21,11 @@ const ALLOWED_HOSTS = /(^|\.)(fcm\.googleapis\.com|push\.apple\.com|push\.servic
 const devices = new Map(); // id -> { sub, rules, lang, created }
 const fired = new Map();   // `${devId}:${ruleId}:${tripId}` -> 时间戳（去重，3 小时）
 let vapid = null, ready = false, arrivalsFn = null;
+// 同时最多跑 n 个，其余按先来后到排队
+const limiter = n => { let free = n; const q = [];
+  return async fn => { if (free) free--; else await new Promise(go => q.push(go)); try { return await fn(); } finally { if (q.length) q.shift()(); else free++; } }; };
+const sendSlot = limiter(10);    // 群发时同时在途的推送数：再多只会让 CPU 瞬时更忙，设备少时没有区别
+const fetchSlot = limiter(3);    // 拉到站数据，与 index.js 的 apiBatchArrivals 一致（GO 每站一次请求）
 export const pushState = { enabled: false, reason: '', sent: 0, failed: 0, lastError: null, lastCheck: null };
 
 async function loadVapid() {
@@ -67,8 +72,12 @@ async function loadDevices() {
 
 export const vapidPublicKey = () => vapid?.publicKey || null;
 const devId = endpoint => crypto.createHash('sha256').update(endpoint).digest('base64url').slice(0, 22);
-async function saveDevice(id) { await kvSet('push:dev:' + id, devices.get(id)); }
-async function saveIndex() { await kvSet('push:index', [...devices.keys()]); }
+async function saveDevice(id) { if (devices.has(id)) await kvSet('push:dev:' + id, devices.get(id)); }   // 发送途中失效被删掉的设备不再写回
+// 索引排队写：几台设备同时失效时，先发的旧索引不会盖掉后发的新索引；还没开始的那次写合并成一次
+let idxLast = Promise.resolve(), idxNext = null;
+function saveIndex() {
+  return idxNext ??= idxLast = idxLast.catch(() => {}).then(() => { idxNext = null; return kvSet('push:index', [...devices.keys()]); });
+}
 
 function validSub(sub) {
   try {
@@ -161,11 +170,16 @@ export function digestStats() {
     ready: all.filter(g => g.enabled && g.stops?.length).length };
 }
 
+async function fetchArrivals(stops) {
+  const out = new Map();
+  await Promise.all(stops.map(async s => {
+    const key = `${s.agency}:${s.id}`;
+    try { out.set(key, await fetchSlot(() => arrivalsFn(s.agency, s.id))); } catch { out.set(key, []); }
+  }));
+  return out;
+}
 async function digestPayload(dg) {
-  const arr = new Map();
-  for (const s of dg.stops.slice(0, 8)) {
-    try { arr.set(`${s.agency}:${s.id}`, await arrivalsFn(s.agency, s.id)); } catch { arr.set(`${s.agency}:${s.id}`, []); }
-  }
+  const arr = await fetchArrivals(dg.stops.slice(0, 8));
   return buildDigest(dg.stops, arr, Math.floor(Date.now() / 1000), torontoNow().hm);
 }
 
@@ -176,15 +190,17 @@ export async function sendDigestNow(id) {
   if (!await send(id, { title: m.title, body: m.body, tag: 'digest', url: '/?tab=favs' }, 1800)) throw Object.assign(new Error(pushState.lastError || 'send_failed'), { code: 502 });
 }
 
-async function checkDigests(t) {
-  for (const x of targets()) {
-    const dg = x.digest;
-    if (!digestDue(dg, t)) continue;
-    const m = await digestPayload(dg);
-    if (m.empty && !digestLastCall(dg, t)) continue; // 刚唤醒、实时数据还没到：下一轮再试
-    if (await sendTo(x.devIds, { title: m.title, body: m.body, tag: 'digest', url: '/?tab=favs' }, 1800)) {
-      await x.update(o => { if (o.digest) o.digest.lastDate = t.date; });
-    }
+// 各对象的摘要同时发，互不等待；返回 对象 key -> 发完的 Promise（不会 reject）
+function checkDigests(t) {
+  const running = new Map();
+  for (const x of targets()) if (digestDue(x.digest, t)) running.set(x.key, checkDigest(x, t).catch(e => { pushState.lastError = `digest: ${e.message}`; }));
+  return running;
+}
+async function checkDigest(x, t) {
+  const m = await digestPayload(x.digest);
+  if (m.empty && !digestLastCall(x.digest, t)) return; // 刚唤醒、实时数据还没到：下一轮再试
+  if (await sendTo(x.devIds, { title: m.title, body: m.body, tag: 'digest', url: '/?tab=favs' }, 1800)) {
+    await x.update(o => { if (o.digest) o.digest.lastDate = t.date; });
   }
 }
 
@@ -220,25 +236,30 @@ export async function deleteRule(id, ruleId) {
   await saveDevice(id);
 }
 
-async function send(id, payload, ttl = 120) {
-  const d = devices.get(id);
-  if (!d) return false;
+// slot：群发时传 sendSlot 限制并发；用户点的单条发送不排队
+async function send(id, payload, ttl = 120, slot = fn => fn()) {
   try {
-    await webpush.sendNotification(d.sub, JSON.stringify(payload), {
-      TTL: ttl, urgency: 'high', timeout: 10000,
-      ...(process.env.HTTPS_PROXY && !process.env.RENDER ? { proxy: process.env.HTTPS_PROXY } : {}),
+    const tried = await slot(async () => {
+      const d = devices.get(id);   // 排到了再取：排队期间可能已失效或退订
+      if (!d) return false;
+      await webpush.sendNotification(d.sub, JSON.stringify(payload), {
+        TTL: ttl, urgency: 'high', timeout: 10000,
+        ...(process.env.HTTPS_PROXY && !process.env.RENDER ? { proxy: process.env.HTTPS_PROXY } : {}),
+      });
+      return true;
     });
+    if (!tried) return false;
     pushState.sent++;
     return true;
   } catch (e) {
     pushState.failed++; pushState.lastError = `${e.statusCode || ''} ${e.body || e.message}`.trim().slice(0, 200);
-    if (e.statusCode === 404 || e.statusCode === 410) await unsubscribe(id); // 订阅已失效
+    if (e.statusCode === 404 || e.statusCode === 410) await unsubscribe(id).catch(x => { pushState.lastError = x.message; }); // 订阅已失效；存储出错不影响其他设备，重启后再清
     return false;
   }
 }
 
-// 发给一组设备，返回成功台数
-async function sendTo(ids, payload, ttl) { let n = 0; for (const id of ids) if (await send(id, payload, ttl)) n++; return n; }
+// 同时发给一组设备，返回成功台数
+async function sendTo(ids, payload, ttl) { return (await Promise.all(ids.map(id => send(id, payload, ttl, sendSlot)))).filter(Boolean).length; }
 
 // 推送对象：没认领（或账号模式关闭）的设备 = 自己；账号模式下认领了的设备按账号合并，规则和摘要取账号的
 function targets() {
@@ -355,16 +376,16 @@ async function check() {
   const now = Date.now();
   for (const [k, t] of fired) if (now - t > 3 * 3600e3) fired.delete(k);
   const t = torontoNow();
-  try { await checkDigests(t); } catch (e) { pushState.lastError = `digest: ${e.message}`; }
-  const active = [];
+  const digests = checkDigests(t), active = [];
   for (const x of targets()) for (const r of x.rules) if (inWindow(r, t)) active.push([x, r]);
-  if (!active.length) return; // 没有生效的规则就不拉任何数据
-  const byStop = new Map();
+  if (active.length) await checkRules(active, now, digests); // 没有生效的规则就不拉任何数据
+  await Promise.all(digests.values());   // 全部发完这次检查才算结束，下一次不会叠加
+}
+
+async function checkRules(active, now, digests) {
+  const byStop = new Map(), jobs = new Map();   // jobs：对象 -> 要推的 [规则, 内容]，按规则顺序
   for (const [, r] of active) byStop.set(`${r.stop.agency}:${r.stop.id}`, r.stop);
-  const arrivals = new Map();
-  for (const [key, s] of byStop) {
-    try { arrivals.set(key, await arrivalsFn(s.agency, s.id)); } catch { arrivals.set(key, []); }
-  }
+  const arrivals = await fetchArrivals([...byStop.values()]);
   const nowS = Math.floor(now / 1000);
   for (const [x, r] of active) {
     const list = arrivals.get(`${r.stop.agency}:${r.stop.id}`) || [];
@@ -379,7 +400,25 @@ async function check() {
     const body = zh
       ? `${hit.routeShort} 路${hit.headsign ? `（${hit.headsign}）` : ''}${min <= 0 ? '即将到站' : ` ${min} 分钟后到站`}`
       : `Route ${hit.routeShort}${hit.headsign ? ` (${hit.headsign})` : ''} ${min <= 0 ? 'arriving now' : `in ${min} min`}`;
-    await sendTo(x.devIds, { title: r.stop.name, body, tag: `r-${r.id}`, url: `/?stop=${encodeURIComponent(`${r.stop.agency}:${r.stop.id}`)}` });
-    if (r.once) await x.update(o => { const rr = (o.rules || []).find(z => z.id === r.id); if (rr) rr.enabled = false; });   // 与原逻辑一致：尝试推过就停用
+    if (!jobs.has(x)) jobs.set(x, []);
+    jobs.get(x).push([r, { title: r.stop.name, body, tag: `r-${r.id}`, url: `/?stop=${encodeURIComponent(`${r.stop.agency}:${r.stop.id}`)}` }]);
+  }
+  await Promise.all([...jobs].map(([x, list]) => remind(x, list, digests.get(x.key))));
+}
+
+// 一个对象的提醒：每台设备一条队，同时只有一条在途（保持顺序，没响应的设备最多占一个名额），设备之间互不等待
+async function remind(x, list, digest) {
+  await digest;   // 摘要先于提醒
+  const tail = new Map(x.devIds.map(id => [id, Promise.resolve()]));
+  const sends = list.map(([, payload]) => Promise.all(x.devIds.map(id => {
+    const p = tail.get(id).then(() => send(id, payload, undefined, sendSlot));
+    tail.set(id, p);
+    return p;
+  })));
+  for (const [i, [r]] of list.entries()) {
+    await sends[i];
+    if (!r.once) continue;
+    try { await x.update(o => { const rr = (o.rules || []).find(z => z.id === r.id); if (rr) rr.enabled = false; }); }   // 与原逻辑一致：尝试推过就停用
+    catch (e) { pushState.lastError = e.message; }
   }
 }
