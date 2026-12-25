@@ -346,6 +346,8 @@ for (const [id, m] of [['modeRail', 'rail'], ['modeMetro', 'metro'], ['modeBus',
   $('#' + id).onchange = e => { e.target.checked ? enabledModes.add(m) : enabledModes.delete(m); ls.set('modes', [...enabledModes]); renderVehicles(); };
 }
 
+const routeOrder = new Intl.Collator('en', { numeric: true }); // 共用一个；带选项的 localeCompare 每次调用都很慢
+let chipHtml = null;
 function renderChips() {
   if ($('#filterPanel').hidden) return;
   const groups = new Map(); // agency -> Map(routeShort -> v)
@@ -355,7 +357,7 @@ function renderChips() {
     if (!g.has(v.routeShort)) g.set(v.routeShort, v);
   }
   const html = agencies.filter(a => groups.has(a.id)).map(a => {
-    const routes = [...groups.get(a.id).values()].sort((x, y) => String(x.routeShort).localeCompare(String(y.routeShort), 'en', { numeric: true }));
+    const routes = [...groups.get(a.id).values()].sort((x, y) => routeOrder.compare(String(x.routeShort), String(y.routeShort)));
     return `<div class="chip-group"><h4><span><span class="tag" style="background:${a.color}">${esc(a.name)}</span> ${routes.length} 条线在跑</span>
       <span><button class="link-btn" data-all="${a.id}" data-on="1">全选</button> <button class="link-btn" data-all="${a.id}" data-on="0">全不选</button></span></h4>
       <div class="chips">${routes.map(v => {
@@ -363,6 +365,8 @@ function renderChips() {
         return `<button class="chip ${hiddenRoutes.has(k) ? 'off' : ''}" data-route="${esc(k)}" style="background:${v.routeColor};color:${v.textColor}">${esc(v.routeShort)}</button>`;
       }).join('')}</div></div>`;
   }).join('');
+  if (html === chipHtml) return; // 线路没变就不重建 DOM
+  chipHtml = html;
   $('#routeChips').innerHTML = html || '<div class="hint">暂无在跑的车辆。</div>';
 }
 $('#routeChips').addEventListener('click', e => {
