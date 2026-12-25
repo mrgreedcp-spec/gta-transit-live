@@ -24,8 +24,7 @@ async function agencyPart(a) {
   const st = store[a.id];
   if (a.goApi) {
     if (!goKey()) return { list: [] };
-    const got = [];
-    for (const kind of ['Trains', 'Buses']) got.push(await goGet(`ServiceataGlance/${kind}/All`).catch(() => null));
+    const got = await Promise.all(['Trains', 'Buses'].map(kind => goGet(`ServiceataGlance/${kind}/All`).catch(() => null)));
     try { return await partOf(a.id, [...got, st], () => goVehicles(st)); } catch { return { list: [] }; }
   }
   // 延误来自 TripUpdates，最多等 1.5 秒，拿不到就显示灰色
