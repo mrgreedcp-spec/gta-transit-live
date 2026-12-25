@@ -1,12 +1,12 @@
 import GtfsRt from 'gtfs-realtime-bindings';
 import { AGENCIES } from './agencies.js';
-import { fetchBuffer, errMsg } from './fetch.js';
+import { fetchBuffer, errMsg, waitFor, DEAD_MS } from './fetch.js';
 
 const { FeedMessage } = GtfsRt.transit_realtime;
 const TTL_MS = 15000;
 const num = v => v == null ? null : (typeof v === 'object' ? (v.toNumber ? v.toNumber() : Number(v)) : Number(v));
 
-// cache[agencyId][kind] = { feed, feedTs, fetchedAt, error, errorAt, inflight, stopIndex }
+// cache[agencyId][kind] = { feed, feedTs, fetchedAt, error, errorAt, inflight, startedAt, stopIndex }
 const cache = {};
 
 function slot(id, kind) {
@@ -17,13 +17,15 @@ function slot(id, kind) {
 function urlFor(a, kind) { return kind === 'vehicles' ? a.vehiclesUrl : a.tripUpdatesUrl; }
 
 // 返回最近一次成功的 feed（过期则先拉一次）。失败时保留旧数据并记录错误。
-export async function getFeed(a, kind, maxWaitMs = 4000) {
+// strict（推送提醒用）：每次都等满 maxWaitMs，不管这个源刚才是否失败过。
+export async function getFeed(a, kind, maxWaitMs = 4000, { strict = false } = {}) {
   const s = slot(a.id, kind);
   const url = urlFor(a, kind);
   if (!a.enabled || !url) return s;
   const fresh = Date.now() - Math.max(s.fetchedAt, s.errorAt) < TTL_MS;
   if (fresh) return s;
   if (!s.inflight) {
+    s.startedAt = Date.now();
     s.inflight = (async () => {
       try {
         const buf = await fetchBuffer(url, kind === 'tripUpdates' ? 30000 : 12000);
@@ -44,7 +46,11 @@ export async function getFeed(a, kind, maxWaitMs = 4000) {
     })();
   }
   // 慢源（如连不通的 TTC）最多等 4 秒，先返回已有数据，不拖慢整体。
-  await Promise.race([s.inflight, new Promise(r => setTimeout(r, maxWaitMs))]);
+  if (!strict) {
+    if (s.error && Date.now() - s.errorAt < DEAD_MS) return s;
+    maxWaitMs -= Date.now() - s.startedAt;
+  }
+  await waitFor(s.inflight, maxWaitMs);
   return s;
 }
 
