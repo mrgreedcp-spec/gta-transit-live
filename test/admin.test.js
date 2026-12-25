@@ -2,7 +2,7 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 
-const store = new Map(); let kvCalls = 0, failUserWrite = false, slowUser = false;
+const store = new Map(); let kvCalls = 0, failUserWrite = false, slowUser = false, slowWrites = 0;
 const sent = [];
 mock.module('web-push', { namedExports: {
   setVapidDetails() {}, generateVAPIDKeys: () => ({}),
@@ -11,10 +11,11 @@ mock.module('web-push', { namedExports: {
 mock.module(new URL('../server/kv.js', import.meta.url).href, { namedExports: {
   kvPersistent: true,
   kvGet: async k => { kvCalls++; return store.has(k) ? structuredClone(store.get(k)) : null; },
+  kvMGet: async ks => { kvCalls++; return ks.map(k => structuredClone(store.get(k) ?? null)); },
   kvSet: async (k, v) => {
     kvCalls++; if (failUserWrite && k.startsWith('acct:user:')) throw new Error('boom');
     v = structuredClone(v);
-    if (slowUser && k.startsWith('acct:user:')) await new Promise(r => setTimeout(r, 400));
+    if (slowUser && k.startsWith('acct:user:')) { slowWrites++; await new Promise(r => setTimeout(r, 400)); }
     store.set(k, v);
   },
   kvDel: async k => { kvCalls++; store.delete(k); },
@@ -172,9 +173,9 @@ test('并发：两人抢同一个名字、改名和注册抢同一个名字，�
 });
 
 test('回归：改名已占位时，注册同名被拒', async () => {
-  slowUser = true;
+  slowUser = true; slowWrites = 0;
   const p = A.renameUser(bob, 'slot_name', PW);
-  await new Promise(r => setTimeout(r, 250));   // 改名已验完密码、正在写存储
+  while (!slowWrites) await new Promise(r => setTimeout(r, 5));   // 等到改名已验完密码、正在写存储（机器忙时验密码可能超过几百毫秒）
   await assert.rejects(mk('slot_name'), /name_taken/);
   await p; slowUser = false;
   assert.equal(A.uidByName('slot_name'), bob);

@@ -105,17 +105,27 @@ export function goStatus() {
   return { state: status.lastOkAt ? 'ok' : 'idle', count: lastVehicleCount, fetchedAt: status.lastOkAt ? Math.round(status.lastOkAt / 1000) : null };
 }
 
+// 新建 Intl.DateTimeFormat 很慢（每辆车都要换算一次时间），所以全局只建一个，并按小时记住时差
+const TORONTO = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Toronto', hourCycle: 'h23',
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const offsets = new Map(); // 整点毫秒 -> 时差毫秒，最多 500 条
+
 // GO 时间是多伦多本地时间字符串 "2026-11-15 10:30:00" → epoch 秒
 export function torontoToEpoch(s) {
   if (!s) return null;
   const m = String(s).match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
   if (!m) return null;
   const asUtc = Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
-  const fmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Toronto', hourCycle: 'h23',
-    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  const p = Object.fromEntries(fmt.formatToParts(new Date(asUtc)).map(x => [x.type, x.value]));
-  const tzAsUtc = Date.UTC(+p.year, p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
-  return Math.round((asUtc - (tzAsUtc - asUtc)) / 1000);
+  // 1970 年起时差只在整点变；更早有例外（1895、1919 年），不取整
+  const at = asUtc >= 0 ? asUtc - asUtc % 3600000 : asUtc;
+  let off = offsets.get(at);
+  if (off === undefined) {
+    const p = Object.fromEntries(TORONTO.formatToParts(new Date(at)).map(x => [x.type, x.value]));
+    off = Date.UTC(+p.year, p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - at;
+    if (offsets.size >= 500) offsets.clear();
+    offsets.set(at, off);
+  }
+  return Math.round((asUtc - off) / 1000);
 }
 
 const arr = x => Array.isArray(x) ? x : x ? [x] : [];

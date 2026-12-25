@@ -1,10 +1,12 @@
 // GTA 公交实时 · 全屏实时地图
 const REFRESH_MS = 20000;
+const POLL_WAIT_MS = 35000;     // 轮询最多等这么久。单站到站在服务端最长等 30 秒，30 秒来回的慢网也要能拿到结果，所以不能更短
 const DOM_LIMIT = 250;          // 视野内车辆超过这个数，改用 canvas 小圆点
 const BUS_ZOOM = 12;            // 「缩小时只显示火车」开启时，公交从这一级开始显示
 const STOP_ZOOM = 15;           // 站点图层从这一级开始显示
 const TWEEN_MS = REFRESH_MS;    // 车辆平滑移动：两次刷新之间线性补间
-const DOM_STEP_MS = 50, CV_STEP_MS = 250; // 动画步长：DOM 车标 20 帧/秒，canvas 圆点 4 帧/秒
+const DOM_STEP_MS = 50, CV_STEP_MS = 250; // 动画最短步长：DOM 车标 20 帧/秒，canvas 圆点 4 帧/秒
+const STEP_MPS = 15;            // 按这个车速（米/秒）算步长：每步约走半个像素
 const MAX_TWEEN_M = 1500;       // 一次位移超过这个距离就直接跳过去（换班、数据跳变）
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -13,11 +15,28 @@ const ls = { get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?
 const fmtClock = t => new Date(t * 1000).toLocaleTimeString('en-CA', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'America/Toronto' });
 
 // ---------- 网络 ----------
-async function api(url) {
-  const r = await fetch(url, { headers: { accept: 'application/json' } });
-  if (r.status === 401) { location.href = '/login'; throw new Error('login'); }
-  if (!r.ok && r.status !== 503) throw new Error('HTTP ' + r.status);
-  return r.json();
+// wait 只给轮询用：这么久没有回应（收到响应头后重新计时）就放弃，抛 TypeError，跟断网一样处理。用户操作不传，不限时
+async function api(url, { wait = 0, ctl = new AbortController() } = {}) {
+  let timer, late = false;
+  const arm = () => { clearTimeout(timer); if (wait) timer = setTimeout(() => { late = true; ctl.abort(); }, wait); };
+  try {
+    arm();
+    const r = await fetch(url, { headers: { accept: 'application/json' }, signal: ctl.signal });
+    arm();
+    if (r.status === 401) { location.href = '/login'; throw new Error('login'); }
+    if (!r.ok && r.status !== 503) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } catch (e) { throw late ? new TypeError('timeout') : e; } finally { clearTimeout(timer); }
+}
+// 轮询：同一个地址还没返回就共用，慢网上不越堆越多
+const polls = new Map(); // url -> { ctl, done }
+function poll(url) {
+  let p = polls.get(url);
+  if (!p) {
+    polls.set(url, p = { ctl: new AbortController() });
+    p.done = api(url, { wait: POLL_WAIT_MS, ctl: p.ctl }).finally(() => { if (polls.get(url) === p) polls.delete(url); });
+  }
+  return p.done;
 }
 
 // ---------- 地图 ----------
@@ -71,9 +90,13 @@ function visibleVehicles() {
 
 // ---------- 平滑移动 ----------
 const motion = new Map(); // key -> { fLat, fLon, tLat, tLon, t0, dur, at }
-let activeUntil = 0, settled = true, lastDom = 0, lastCv = 0, rafOn = false;
-// 只在有车在补间时跑逐帧循环；车都停稳就停下，手机更省电
-const kickAnim = () => { if (!rafOn) { rafOn = true; requestAnimationFrame(animateFrame); } };
+let activeUntil = 0, settled = true, lastCv = 0, animTimer = 0;
+// Leaflet 把车标位置取整到像素，缩得越小车越慢，步子太密只会重复画同一个像素
+const stepMs = zoom => Math.max(DOM_STEP_MS, 500 * 156543 * Math.cos(43.7 * Math.PI / 180) / 2 ** zoom / STEP_MPS);
+// 跟随时地图逐帧平移，车标保持最短步长，免得相对地图抖动
+const animStep = () => selected?.follow ? DOM_STEP_MS : stepMs(map.getZoom());
+// 只在有车在补间、页面可见时用定时器走步；车都停稳就停下，手机更省电
+const kickAnim = (wait = animStep()) => { clearTimeout(animTimer); if (!settled && !document.hidden) animTimer = setTimeout(animateFrame, wait); };
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 function posOf(key, v, now = performance.now()) {
@@ -102,22 +125,25 @@ function updateMotion(vehicles) {
   if (!settled) kickAnim();
 }
 
-function animateFrame(now) {
-  if (map._animatingZoom) { requestAnimationFrame(animateFrame); return; }
-  const live = now <= activeUntil;
-  if (!live && settled) { rafOn = false; return; }
-  requestAnimationFrame(animateFrame);
-  const domStep = !live || now - lastDom >= DOM_STEP_MS, cvStep = !live || now - lastCv >= CV_STEP_MS;
-  if (!domStep && !cvStep) return;
-  if (domStep) lastDom = now;
+function animateFrame(zoomEvent) {
+  if (settled || document.hidden) return;
+  if (map._animatingZoom) { kickAnim(DOM_STEP_MS); return; }
+  const now = performance.now(), live = now < activeUntil, step = animStep();
+  const exact = zoomEvent || !live; // 缩放开始、补间结束：不管像素变没变，都写入精确位置
+  const cvStep = exact || now - lastCv >= CV_STEP_MS - step / 2; // 圆点跟着最接近 250ms 的那一步走
   if (cvStep) lastCv = now;
   for (const [key, rec] of markers) {
-    if (rec.kind === 'cv' ? !cvStep : !domStep) continue;
-    const e = motion.get(key);
-    if (e?.dur) rec.m.setLatLng(posOf(key, rec.v, now));
+    if (rec.kind === 'cv' && !cvStep) continue;
+    if (!motion.get(key)?.dur) continue;
+    const pos = posOf(key, rec.v, now);
+    if (exact || !map.latLngToLayerPoint(pos).equals(map.latLngToLayerPoint(rec.m.getLatLng()))) rec.m.setLatLng(pos); // 像素没变就不动
   }
   settled = !live;
+  kickAnim(Math.min(step, Math.max(0, activeUntil - now))); // 最后一步正好落在补间终点
 }
+map.on('zoomstart', animateFrame); // 放大前先对准，否则缩小时攒下的不到 1 像素的偏差会被放大
+map.on('zoomend', () => kickAnim()); // 换了缩放级别，步长要重算
+document.addEventListener('visibilitychange', () => kickAnim(0)); // 切到后台停下，回来马上补上位置
 
 function bearingOf(v, key) {
   if (v.bearing != null) return v.bearing;
@@ -189,13 +215,26 @@ function vehIcon(v, dc, b, sel = false) {
   });
 }
 
+let vehReq = null; // 正在等的车辆请求 { url, ctl, done }。最多一个：范围没变就共用，变了就取消旧的，旧结果不会盖掉新的
+function dropVehicles() { vehReq?.ctl.abort(); vehReq = null; }
 async function loadVehicles() {
   const ids = [...enabled].join(',');
-  if (!ids) { lastVehicles = []; renderVehicles(); return; }
+  if (!ids) { dropVehicles(); lastVehicles = []; renderVehicles(); return; }
   // 低缩放看全区；放大后只取视野附近，省流量
   const b = map.getBounds().pad(0.5);
   const bbox = map.getZoom() >= 12 ? `&bbox=${[b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map(x => x.toFixed(4)).join(',')}` : '';
-  const r = await api(`/api/vehicles?agencies=${ids}${bbox}`);
+  const url = `/api/vehicles?agencies=${ids}${bbox}`;
+  if (vehReq?.url !== url) {
+    dropVehicles();
+    const mine = vehReq = { url, ctl: new AbortController() };
+    mine.done = api(url, { wait: POLL_WAIT_MS, ctl: mine.ctl }).then(r => { if (vehReq === mine) applyVehicles(r); })
+      .catch(e => { if (vehReq === mine) throw e; }) // 被新请求取代：不算出错
+      .then(() => { if (vehReq !== mine) return vehReq?.done; }) // 结果以新请求为准
+      .finally(() => { if (vehReq === mine) vehReq = null; });
+  }
+  return vehReq.done;
+}
+function applyVehicles(r) {
   serverNow = r.now;
   lastVehicles = r.vehicles;
   updateMotion(r.vehicles);
@@ -230,7 +269,7 @@ function clearVehicle() {
 async function loadTrip() {
   if (!selected) return;
   const sel = selected, v = sel.v;
-  const r = await api(`/api/trip/${v.agency}/${encodeURIComponent(v.tripId || '-')}?veh=${encodeURIComponent(v.id)}&route=${encodeURIComponent(v.routeId || v.routeShort || '')}`);
+  const r = await poll(`/api/trip/${v.agency}/${encodeURIComponent(v.tripId || '-')}?veh=${encodeURIComponent(v.id)}&route=${encodeURIComponent(v.routeId || v.routeShort || '')}`);
   if (selected !== sel) return;
   sel.trip = r;
   renderTrip(r);
@@ -338,6 +377,8 @@ for (const [id, m] of [['modeRail', 'rail'], ['modeMetro', 'metro'], ['modeBus',
   $('#' + id).onchange = e => { e.target.checked ? enabledModes.add(m) : enabledModes.delete(m); ls.set('modes', [...enabledModes]); renderVehicles(); };
 }
 
+const routeOrder = new Intl.Collator('en', { numeric: true }); // 共用一个；带选项的 localeCompare 每次调用都很慢
+let chipHtml = null;
 function renderChips() {
   if ($('#filterPanel').hidden) return;
   const groups = new Map(); // agency -> Map(routeShort -> v)
@@ -347,7 +388,7 @@ function renderChips() {
     if (!g.has(v.routeShort)) g.set(v.routeShort, v);
   }
   const html = agencies.filter(a => groups.has(a.id)).map(a => {
-    const routes = [...groups.get(a.id).values()].sort((x, y) => String(x.routeShort).localeCompare(String(y.routeShort), 'en', { numeric: true }));
+    const routes = [...groups.get(a.id).values()].sort((x, y) => routeOrder.compare(String(x.routeShort), String(y.routeShort)));
     return `<div class="chip-group"><h4><span><span class="tag" style="background:${a.color}">${esc(a.name)}</span> ${routes.length} 条线在跑</span>
       <span><button class="link-btn" data-all="${a.id}" data-on="1">全选</button> <button class="link-btn" data-all="${a.id}" data-on="0">全不选</button></span></h4>
       <div class="chips">${routes.map(v => {
@@ -355,6 +396,8 @@ function renderChips() {
         return `<button class="chip ${hiddenRoutes.has(k) ? 'off' : ''}" data-route="${esc(k)}" style="background:${v.routeColor};color:${v.textColor}">${esc(v.routeShort)}</button>`;
       }).join('')}</div></div>`;
   }).join('');
+  if (html === chipHtml) return; // 线路没变就不重建 DOM
+  chipHtml = html;
   $('#routeChips').innerHTML = html || '<div class="hint">暂无在跑的车辆。</div>';
 }
 $('#routeChips').addEventListener('click', e => {
@@ -508,7 +551,7 @@ function selectStop(s, { pan = true } = {}) {
   $('#arrivals').innerHTML = `${stopTitle(s)}<div class="empty">实时到站加载中…</div>`;
   $('#remindForm').innerHTML = '';
   showTab('stop');
-  loadArrivals();
+  loadArrivals().catch(() => {});
   syncBack();
 }
 
@@ -522,7 +565,7 @@ function stopTitle(s) {
 async function loadArrivals() {
   if (!selectedStop) return;
   const s = selectedStop;
-  const r = await api(`/api/stops/${s.agency}/${encodeURIComponent(s.id)}/arrivals`);
+  const r = await poll(`/api/stops/${s.agency}/${encodeURIComponent(s.id)}/arrivals`);
   if (selectedStop !== s) return;
   const rows = r.arrivals.map(a => {
     const min = Math.round((a.time - r.now) / 60);
@@ -636,7 +679,7 @@ $('#favList').addEventListener('click', e => {
 async function batchNext(list) {
   if (!list.length) return;
   const qs = list.slice(0, 30).map(f => 's=' + encodeURIComponent(favKey(f))).join('&');
-  const r = await api(`/api/arrivals?${qs}&limit=2`);
+  const r = await poll(`/api/arrivals?${qs}&limit=2`);
   for (const x of r.results) {
     nextTxt.set(`${x.agency}:${x.id}`, x.arrivals.length
       ? x.arrivals.map(a => { const m = Math.round((a.time - r.now) / 60); return `${a.routeShort} ${m <= 0 ? '即到' : m + '分'}`; }).join(' · ')
@@ -808,7 +851,7 @@ $('#pwForm').onsubmit = async e => {
 };
 
 async function loadStatus() {
-  const r = await api('/api/status');
+  const r = await api('/api/status', { wait: POLL_WAIT_MS });
   for (const id of ['#fbBtn', '#fbLink']) { const b = $(id); if (b) b.hidden = !r.feedback; }   // 服务端没开反馈（或没持久存储）就不显示入口
   document.body.classList.toggle('fb-on', !!r.feedback && !!$('#fbBtn'));
   const guideLink = $('#guideLink'); if (guideLink) guideLink.hidden = !r.guide;
@@ -833,7 +876,7 @@ async function loadStatus() {
 
 async function loadGoExtra() {
   if ($('#goExtra').hidden) return;
-  const [u, al] = await Promise.all([api('/api/go/union'), api('/api/go/alerts')]);
+  const [u, al] = await Promise.all([poll('/api/go/union'), poll('/api/go/alerts')]);
   $('#goUnion').innerHTML = u.departures ? `<table>${u.departures.slice(0, 10).map(d =>
     `<tr><td>${d.time ? fmtClock(d.time) : ''}</td><td>${esc(d.service)}</td><td>站台 ${esc(d.platform || '-')}</td><td class="code">${esc(d.info || '')}</td></tr>`).join('')}</table>`
     : `<div class="empty">${esc(u.error || '')}</div>`;
@@ -854,9 +897,9 @@ function closeFeedback() {
   m.hidden = true; document.activeElement?.blur?.();
   syncBack();
 }
-// 当前缓存的 App 版本（gta-shell-vNN 里最大的那个）
+// 当前缓存的 App 版本（gta-shell-vNN-构建号 里最大的 vNN）
 async function appVer() {
-  try { return (await caches.keys()).map(k => /^gta-shell-(v\d+)$/.exec(k)?.[1]).filter(Boolean).sort((a, b) => +b.slice(1) - +a.slice(1))[0] || ''; }
+  try { return (await caches.keys()).map(k => /^gta-shell-(v\d+)/.exec(k)?.[1]).filter(Boolean).sort((a, b) => +b.slice(1) - +a.slice(1))[0] || ''; }
   catch { return ''; }
 }
 on('#fbBtn', 'onclick', openFeedback);
@@ -913,12 +956,26 @@ addEventListener('popstate', () => {
 syncBack(); // 刷新后如果停在占位记录上，把它退掉
 
 // ---------- 刷新循环 ----------
-let retryTimer;
-async function tick() {
+let retryTimer, ticking = null;
+async function tick(fresh) {
   if (document.hidden) return; // 后台不轮询：省流量，也让云端能休眠
+  if (fresh) { // 刚回到前台：旧连接可能已经断了却没有提示，全部放弃重新拿
+    dropVehicles();
+    for (const p of polls.values()) p.ctl.abort();
+    polls.clear();
+  } else if (ticking) { // 上一轮的车辆还没回来：不重复要，只发一个约 1 KB 的状态请求。连接已断时，HTTP/2 浏览器要靠新请求才会探测到，然后自动换连接重发
+    loadStatus().catch(() => {});
+    return;
+  }
   clearTimeout(retryTimer);
-  const rs = await Promise.allSettled([loadVehicles(), loadArrivals(), loadFavArrivals(), refreshNear(), loadTrip()]);
-  const down = rs[0].status === 'rejected' && rs[0].reason instanceof TypeError;
+  const me = ticking = {};
+  // 只有车辆决定这一轮何时结束。到站最长要等 30 秒，不能让车辆停着等它；它没回来时下一轮共用同一个请求
+  const [veh, ...rest] = [loadVehicles(), loadArrivals(), loadFavArrivals(), refreshNear(), loadTrip()];
+  Promise.allSettled(rest); // 失败不管，下一轮再拿
+  const err = await veh.then(() => null, e => e);
+  if (ticking !== me) return; // 期间回到前台开了新的一轮
+  ticking = null;
+  const down = err instanceof TypeError;
   $('#banner').hidden = !down;
   if (down) { $('#banner').textContent = '服务唤醒中或网络断开，约 1 分钟内自动恢复…'; retryTimer = setTimeout(tick, 5000); return; }
   loadStatus().catch(() => {});
@@ -949,6 +1006,6 @@ async function tick() {
   }
   setInterval(tick, REFRESH_MS);
 })();
-document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(true); });
 addEventListener('resize', () => { map.invalidateSize(); setDrawer(drawerState); });
 if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});

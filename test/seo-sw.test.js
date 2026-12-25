@@ -20,8 +20,8 @@ function worker() {
         claim: async () => {},
       },
     },
-    fetch: async url => ({ ok: true, redirected: url === '/live', clone() { return this; } }),
-    caches: { open: async () => ({ put: async (url, response) => stored.push({ url, response }) }) },
+    fetch: async url => ({ ok: true, redirected: url === '/live', headers: new Headers({ 'x-build': '__BUILD__' }) }),
+    caches: { open: async () => ({ put: async (url, response) => stored.push({ url, response }) }), delete: async () => true },
   };
   vm.runInNewContext(source, scope, { filename: 'public/sw.js' });
   return { handlers, opened, stored, origin };
@@ -54,8 +54,6 @@ test('install cannot cache a login redirect as the live map', async () => {
   const w = worker();
   let done;
   w.handlers.install({ waitUntil(p) { done = p; } });
-  await done;
-  assert.ok(w.stored.some(x => x.url === '/app.js'));
-  assert.ok(!w.stored.some(x => x.url === '/live'));
-  assert.ok(!w.stored.some(x => x.url === '/'));
+  await assert.rejects(done, /shell: \/live/);   // 整次安装作废：旧版本继续用，一个文件也不留
+  assert.equal(w.stored.length, 0);
 });

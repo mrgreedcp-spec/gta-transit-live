@@ -62,7 +62,7 @@
 
 - 原来的 `/?stop=…`、`/?tab=…`、`/?ref=…` 在指南开启时转到 `/live` 并保留查询参数。
 - PWA manifest 的 `start_url` 变为 `/live`。已经安装、仍保留根路径启动地址的 PWA，由首页的 `LegacyLaunch` 在 standalone 模式下转入地图。
-- Service worker v23 只缓存地图外壳，不拦截公开指南、Next.js/RSC、账号或 API 请求；不会把登录重定向缓存成地图。
+- Service worker 只缓存地图外壳（v24 起缓存优先），不拦截公开指南、Next.js/RSC、账号或 API 请求；不会把登录重定向缓存成地图。
 - 旧通知和通用提醒中的根路径 URL 转到 `/live`，保留站点、收藏等参数。
 - 地图状态页在指南开启时显示“公交指南与票价计算”入口。
 

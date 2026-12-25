@@ -6,6 +6,7 @@ const store = new Map(); let failGet = false, failSet = false, slow = false;
 mock.module(new URL('../server/kv.js', import.meta.url).href, { namedExports: {
   kvPersistent: true,
   kvGet: async k => { if (failGet && k === 'feedback:list') throw new Error('down'); return store.has(k) ? structuredClone(store.get(k)) : null; },
+  kvMGet: async ks => ks.map(k => structuredClone(store.get(k) ?? null)),
   kvSet: async (k, v) => {
     if (failSet && k === 'feedback:list') throw new Error('down');
     v = structuredClone(v);

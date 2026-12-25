@@ -14,6 +14,7 @@ import { accountsOn, accountsWanted, accountsWhyOff, startAccounts, sessionCooki
 import { feedbackOn, loadFeedback, addFeedback, feedbackList } from './feedback.js';
 import { logout, changePassword, getFavs, setFavs, isAdmin, renameUser, adminList, adminResetPassword, normalizeName } from './accounts.js';
 import { startGrowth, growthStats, adminAsset } from './growth.js';
+import { createFiles } from './files.js';
 import { createSeoGuide, markPrivateResponse, handleLivePage } from './seo-guide.js';
 
 async function readJson(req, limit = 16384) {
@@ -23,22 +24,21 @@ async function readJson(req, limit = 16384) {
   try { return JSON.parse(data || '{}'); } catch { throw Object.assign(new Error('bad_json'), { code: 400 }); }
 }
 import { AGENCIES, byId } from './agencies.js';
-import { getFeed, feedStatus, vehiclesOf, arrivalsAt, tripDelays, routeStyle, modeOf, tripUpdateOf, tripStops } from './realtime.js';
+import { getFeed, feedStatus, arrivalsAt, tripDelays, routeStyle, modeOf, tripUpdateOf, tripStops } from './realtime.js';
 import { store, loadStatic, staticStatus, searchStops, stopsNear, stopsInBbox, shapeOf, routeShapes } from './static.js';
-import { goKey, goGet, goStatus, goVehicles, goArrivals, goUnionDepartures, goAlerts, goFares } from './go.js';
+import { goKey, goGet, goStatus, goArrivals, goUnionDepartures, goAlerts, goFares } from './go.js';
+import { vehiclesAnswer } from './vehicles.js';
 
 const PORT = +process.env.PORT || 8821;
 const HOST = process.env.HOST || '127.0.0.1';
 const ROOT = path.resolve(import.meta.dirname, '..');
-const STATIC_DIRS = { '/leaflet/': path.join(ROOT, 'node_modules/leaflet/dist'), '/': path.join(ROOT, 'public') };
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml',
-  '.webmanifest': 'application/manifest+json', '.json': 'application/json', '.ico': 'image/x-icon' };
-const NO_CACHE = /(\.html|\.webmanifest|\/sw\.js)$/;
+const serveFile = await createFiles(ROOT);
 const now = () => Math.floor(Date.now() / 1000);
 const handleSeoGuide = await createSeoGuide();
 
+const wantsGzip = req => /\bgzip\b/.test(req?.headers['accept-encoding'] || '');
 function compress(req, headers, buf) {
-  if (buf.length > 1024 && /\bgzip\b/.test(req?.headers['accept-encoding'] || '')) {
+  if (buf.length > 1024 && wantsGzip(req)) {
     headers['content-encoding'] = 'gzip'; headers.vary = 'accept-encoding';
     return zlib.gzipSync(buf);
   }
@@ -68,23 +68,10 @@ async function apiStatus() {
   };
 }
 
-async function apiVehicles(q, bboxStr) {
-  const list = await Promise.all(pickAgencies(q).map(async a => {
-    if (a.goApi) {
-      if (!goKey()) return [];
-      try { return await goVehicles(store[a.id]); } catch { return []; }
-    }
-    // 延误来自 TripUpdates，最多等 1.5 秒，拿不到就显示灰色
-    const [s, tu] = await Promise.all([getFeed(a, 'vehicles'), a.tripUpdatesUrl ? getFeed(a, 'tripUpdates', 1500) : null]);
-    return vehiclesOf(a, s, store[a.id], tripDelays(tu));
-  }));
-  let vehicles = list.flat();
-  const b = (bboxStr || '').split(',').map(Number);
-  if (b.length === 4 && b.every(Number.isFinite)) {
-    const [w, so, e, n] = b, dx = (e - w) * 0.2, dy = (n - so) * 0.2;
-    vehicles = vehicles.filter(v => v.lon >= w - dx && v.lon <= e + dx && v.lat >= so - dy && v.lat <= n + dy);
-  }
-  return { now: now(), vehicles };
+async function sendVehicles(req, res, q) {
+  const { headers, body } = await vehiclesAnswer(pickAgencies(q.get('agencies')), q.get('bbox'), wantsGzip(req));
+  res.writeHead(200, headers);
+  res.end(body);
 }
 
 async function apiArrivals(agencyId, stopId, { limit = 20, maxWaitMs = 5000, strict = false } = {}) {
@@ -294,7 +281,7 @@ async function handleApi(url, res, req) {
     if (limited('geo')) return;
     try { return send(res, 200, await geocode(text)); } catch (e) { return send(res, 502, { error: e.message }); }
   }
-  if (p === '/api/vehicles') return send(res, 200, await apiVehicles(q.get('agencies'), q.get('bbox')));
+  if (p === '/api/vehicles') return await sendVehicles(req, res, q);
   if (p === '/api/stops/near') {
     const lat = +q.get('lat'), lon = +q.get('lon');
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return send(res, 400, { error: 'lat/lon required' });
@@ -366,24 +353,6 @@ async function handleNotify(req, res) {
   } catch (e) { return send(res, e.code || 500, { error: e.message }); }
 }
 
-async function serveFile(url, res) {
-  for (const [prefix, dir] of Object.entries(STATIC_DIRS)) {
-    if (!url.pathname.startsWith(prefix)) continue;
-    let rel = decodeURIComponent(url.pathname.slice(prefix.length)) || 'index.html';
-    const file = path.join(dir, rel);
-    if (file !== dir && !file.startsWith(dir + path.sep)) break;
-    try {
-      const raw = await readFile(file);
-      const type = MIME[path.extname(file)] || 'application/octet-stream';
-      const headers = { 'content-type': type, ...(NO_CACHE.test(file) ? { 'cache-control': 'no-cache' } : {}) };
-      const buf = /text|javascript|json/.test(type) ? compress(res.req, headers, raw) : raw;
-      res.writeHead(200, headers);
-      return res.end(buf);
-    } catch { /* try next */ }
-  }
-  res.writeHead(404); res.end('not found');
-}
-
 // 增长仪表盘页面：文件在仓库 admin/ 目录，只给管理员；其他人和不存在的路径一样 404
 async function serveAdmin(url, res, req) {
   const f = adminAsset(url.pathname, req.user?.id);
@@ -424,17 +393,20 @@ http.createServer(async (req, res) => {
   console.log(`GO API key：${goKey() ? '已配置' : '未配置（GO 只显示静态站点）'}`);
 });
 
-startAccounts();
+const accountsLoad = startAccounts();
 if (feedbackOn()) loadFeedback().catch(() => {});
 usePushAccounts(accountsOn);
 if (accountsOn && normalizeName(process.env.ADMIN_USER || '')) startGrowth().catch(e => console.warn('[growth] 启动失败', e.message));
 
 // 推送提醒：用和到站接口相同的逻辑取到站；strict = 每次都等实时源，不用 GO 的旧数据
-initPush(async (agency, stopId) => (await apiArrivals(agency, stopId, { limit: 15, maxWaitMs: 8000, strict: true }))[1].arrivals || [])
+const pushLoad = initPush(async (agency, stopId) => (await apiArrivals(agency, stopId, { limit: 15, maxWaitMs: 8000, strict: true }))[1].arrivals || [])
   .catch(e => console.warn('[push] 初始化失败', e.message));
 
-// 后台加载静态 GTFS（并发 3）
+// 后台加载静态 GTFS（并发 3）。解析时刻表很吃 CPU，慢机器上会把 KV 请求拖到超时，所以先等账号和设备载入：
+// 第一次载入结束（成功或失败）就开始，最多等 3 秒；KV 不可用时时刻表照常加载
+const STATIC_WAIT_MS = 3000;
 (async () => {
+  await Promise.race([Promise.allSettled([accountsLoad, pushLoad]), new Promise(r => setTimeout(r, STATIC_WAIT_MS))]);
   const queue = AGENCIES.filter(a => a.enabled && a.staticUrl);
   await Promise.all(Array.from({ length: 3 }, async () => { while (queue.length) await loadStatic(queue.shift()); }));
   console.log('[static] 全部处理完毕');

@@ -49,6 +49,17 @@ export async function kvGet(key) {
   if (kvKind === 'upstash') { const v = await redis(['GET', PREFIX + key]); return v == null ? null : JSON.parse(v); }
   return (await loadFile())[key] ?? null;
 }
+// 批量读：每 50 个 key 一条 MGET，各批并行，返回值与 keys 一一对应，没有的 key 是 null。
+// Upstash 免费版单次请求上限 10 MB；50 个账号 / 设备 key 通常不到 1 MB，写满字段也留有余量。
+// 某一批失败时隔 300 毫秒只重试这一批一次；还失败就和 kvGet 一样抛错，由调用方决定何时重来。
+const MGET_CHUNK = 50, MGET_RETRY_MS = 300;
+export async function kvMGet(keys) {
+  if (kvKind !== 'upstash') { const m = await loadFile(); return keys.map(k => m[k] ?? null); }
+  const cmds = [];
+  for (let i = 0; i < keys.length; i += MGET_CHUNK) cmds.push(['MGET', ...keys.slice(i, i + MGET_CHUNK).map(k => PREFIX + k)]);
+  const parts = await Promise.all(cmds.map(c => redis(c).catch(async () => { await new Promise(r => setTimeout(r, MGET_RETRY_MS)); return redis(c); })));
+  return parts.flat().map(v => (v == null ? null : JSON.parse(v)));
+}
 export async function kvSet(key, value) {
   if (kvKind === 'upstash') return redis(['SET', PREFIX + key, JSON.stringify(value)]);
   (await loadFile())[key] = value; saveFile();
