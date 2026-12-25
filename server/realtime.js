@@ -1,4 +1,5 @@
 import GtfsRt from 'gtfs-realtime-bindings';
+import { decodeTripFeed, indexStops } from './trip-feed.js';
 import { AGENCIES } from './agencies.js';
 import { fetchBuffer, errMsg, waitFor, DEAD_MS } from './fetch.js';
 
@@ -29,7 +30,7 @@ export async function getFeed(a, kind, maxWaitMs = 4000, { strict = false } = {}
     s.inflight = (async () => {
       try {
         const buf = await fetchBuffer(url, kind === 'tripUpdates' ? 30000 : 12000);
-        const feed = FeedMessage.decode(buf);
+        const feed = kind === 'tripUpdates' ? decodeTripFeed(buf) : FeedMessage.decode(buf);
         s.feed = feed;
         s.feedTs = num(feed.header?.timestamp);
         s.fetchedAt = Date.now();
@@ -103,8 +104,8 @@ function buildDelays(s) {
   for (const e of s.feed.entity) {
     const tu = e.tripUpdate;
     if (!tu) continue;
-    const stus = tu.stopTimeUpdate || [];
-    let u = stus.find(x => (num(x.arrival?.time) || num(x.departure?.time) || 0) >= t) || stus[stus.length - 1];
+    let u; // 下一站；全都过站时是最后一站
+    for (u of tu.stops()) if ((num(u.arrival?.time) || num(u.departure?.time) || 0) >= t) break;
     let d = u ? (eventDelay(u.arrival) ?? eventDelay(u.departure)) : null;
     if (d == null && has(tu, 'delay')) d = tu.delay;
     if (d == null) continue;
@@ -150,27 +151,6 @@ export function vehiclesOf(a, s, st, delays) {
   return out;
 }
 
-// stop_id -> [{ tripId, routeId, time, delay, vehicleId }]
-function buildStopIndex(s) {
-  const idx = new Map();
-  for (const e of s.feed.entity) {
-    const tu = e.tripUpdate;
-    if (!tu?.stopTimeUpdate) continue;
-    if (tu.trip?.scheduleRelationship === 3 || tu.trip?.scheduleRelationship === 'CANCELED') continue;
-    for (const u of tu.stopTimeUpdate) {
-      if (!u.stopId) continue;
-      if (u.scheduleRelationship === 1 || u.scheduleRelationship === 'SKIPPED') continue;
-      const time = num(u.arrival?.time) || num(u.departure?.time);
-      if (!time) continue;
-      const delay = eventDelay(u.arrival) ?? eventDelay(u.departure);
-      let list = idx.get(u.stopId);
-      if (!list) idx.set(u.stopId, (list = []));
-      list.push({ tripId: tu.trip?.tripId || null, routeId: tu.trip?.routeId || null, time, delay, vehicleId: tu.vehicle?.id || null });
-    }
-  }
-  return idx;
-}
-
 // 某趟车的 TripUpdate：先按 tripId 找，找不到按车辆 id 找
 export function tripUpdateOf(s, tripId, vehicleId) {
   if (!s?.feed) return null;
@@ -209,10 +189,20 @@ export function tripStops(tu, st, nowSec) {
   return { stops: out, passedCount: passed };
 }
 
+// 某站的预测：[{ tripId, routeId, time, delay, vehicleId }]
 export function arrivalsAt(s, stopId) {
   if (!s.feed) return null;
-  s.stopIndex ??= buildStopIndex(s);
-  return s.stopIndex.get(stopId) || [];
+  s.stopIndex ??= indexStops(s.feed);
+  const out = [];
+  for (const [tu, u] of s.stopIndex(stopId)) {
+    if (tu.trip?.scheduleRelationship === 3 || tu.trip?.scheduleRelationship === 'CANCELED') continue;
+    if (u.scheduleRelationship === 1 || u.scheduleRelationship === 'SKIPPED') continue;
+    const time = num(u.arrival?.time) || num(u.departure?.time);
+    if (!time) continue;
+    const delay = eventDelay(u.arrival) ?? eventDelay(u.departure);
+    out.push({ tripId: tu.trip?.tripId || null, routeId: tu.trip?.routeId || null, time, delay, vehicleId: tu.vehicle?.id || null });
+  }
+  return out;
 }
 
 export { AGENCIES };
