@@ -1,13 +1,14 @@
 // GO Transit OpenDataAPI（https://api.openmetrolinx.com/OpenDataAPI/Help）
 // 免费，但需注册拿 key。key 来源：环境变量 GO_API_KEY，否则读 macOS 钥匙串 go-api-key。
 import { execFileSync } from 'node:child_process';
-import { errMsg, waitFor, DEAD_MS } from './fetch.js';
+import { errMsg, waitFor, DEAD_MS, AHEAD_MS, SOFT_MS, EARLY_MS } from './fetch.js';
 import { routeStyle } from './realtime.js';
 
 const BASE = (process.env.GO_API_BASE || 'https://api.openmetrolinx.com/OpenDataAPI/api/V1').replace(/\/$/, '');
 const TTL_MS = 15000;
 const KEEP_MS = 60000;   // GO 出错或超时时，上次成功的数据最多再用这么久，之后报错
 const MAX_RETRY = 3;     // 不等结果的后台重试，同时最多几个（和批量到站的并发一致）
+const AHEAD_STOPS = 3;   // 单站接口（每站一次请求）同时最多给几个站排提前刷新，免得收藏多的人走后多出一大串请求
 let KEY;
 
 export function goKey() {
@@ -23,9 +24,9 @@ export function goKey() {
 // 允许透传的接口前缀（官方文档全部 V1 分组）
 const ALLOWED = /^(Stop|ServiceUpdate|ServiceataGlance|Schedule|Fares|Fleet|Gtfs|UP)\//;
 
-const cache = new Map(); // path -> { at, data, okAt, error, inflight, startedAt, downAt }
+const cache = new Map(); // path -> { at, data, okAt, error, inflight, startedAt, downAt, soft, early, timer }
 const status = { lastOkAt: null, lastError: null };
-let aliveAt = 0, downAt = 0, retrying = 0; // 整个 GO 最近一次有回应 / 没回应的时刻；正在跑的后台重试数
+let aliveAt = 0, downAt = 0, retrying = 0, aheadStops = 0; // 整个 GO 最近一次有回应 / 没回应的时刻；正在跑的后台重试数；排了提前刷新的站数
 
 // 记一次失败。这次请求期间 GO 对别的路径有过回应：只算这个路径坏；否则算整个 GO 断了，别的站也不用再等一遍。
 function markDown(c) {
@@ -33,8 +34,8 @@ function markDown(c) {
 }
 const isDown = c => Date.now() - Math.max(c.downAt, downAt > aliveAt ? downAt : 0) < DEAD_MS;
 
-function refresh(path, c) {
-  c.startedAt = Date.now();
+function refresh(path, c, soft = false, early = 0) {
+  c.startedAt = Date.now(); c.soft = soft; c.early = early;
   return c.inflight = (async () => {
     try {
       const sep = path.includes('?') ? '&' : '?';
@@ -54,22 +55,42 @@ function refresh(path, c) {
   })();
 }
 
+function retry(path, c) {
+  if (!c.inflight && retrying < MAX_RETRY) { retrying++; refresh(path, c).finally(() => { retrying--; }); }
+}
+
+// 排一次提前刷新（规则见 fetch.js）。断线期间也走后台重试的名额。
+function refreshAhead(path, c, stop) {
+  if (c.timer) clearTimeout(c.timer);
+  else if (stop && aheadStops >= AHEAD_STOPS) return;
+  else if (stop) aheadStops++;
+  c.timer = setTimeout(() => {
+    c.timer = null; if (stop) aheadStops--;
+    if (c.inflight || Date.now() - (c.error ? c.at : c.startedAt) < TTL_MS) return;
+    if (isDown(c)) retry(path, c); else refresh(path, c, true, EARLY_MS);
+  }, AHEAD_MS).unref();
+}
+
 // 调 GO API（JSON）。path 例：'Stop/NextService/UN'
 // 用户请求最多等 maxWaitMs。没拿到新数据时（超时、报错、刚断过不等）只有一条规则：上次成功的数据不超过 KEEP_MS 就用它，否则抛错。
-// strict（推送提醒用）：等到有结果为止，出错就抛错，不用旧数据。
-export async function goGet(path, { ttl = TTL_MS, maxWaitMs = 4000, strict = false } = {}) {
+// strict（推送提醒用）：等到有结果为止，出错就抛错，不用旧数据，不排提前刷新。
+// ahead：前端会每 20 秒再来要的数据才设（'list' 车辆列表，'stop' 单站）。
+export async function goGet(path, { ttl = TTL_MS, maxWaitMs = 4000, strict = false, ahead = null } = {}) {
   if (!goKey()) throw new Error('no_key');
   if (!ALLOWED.test(path)) throw new Error('path_not_allowed');
   let c = cache.get(path);
   if (!c) cache.set(path, (c = { at: 0, okAt: 0, downAt: 0 }));
-  let done = !c.inflight && Date.now() - c.at < ttl;
+  let done = !c.inflight && Date.now() - c.at < ttl + (strict ? 0 : c.early || 0);
+  const mine = !done && !c.inflight, soft = !!c.timer;
+  if (ahead && !strict && (mine || !c.timer)) refreshAhead(path, c, ahead === 'stop');
   if (!done && strict) {
     await (c.inflight || refresh(path, c));
     done = true;
   } else if (!done && isDown(c)) {
-    if (!c.inflight && retrying < MAX_RETRY) { retrying++; refresh(path, c).finally(() => { retrying--; }); }
+    retry(path, c);
   } else if (!done) {
-    if (!c.inflight) refresh(path, c);
+    if (mine) refresh(path, c, soft);
+    if (c.soft && !c.error && Date.now() - c.okAt < SOFT_MS) return c.data;
     done = await waitFor(c.inflight, c.startedAt + maxWaitMs - Date.now());
     if (!done) markDown(c);
   }
@@ -118,7 +139,7 @@ export async function goVehicles(st) {
   const byShort = new Map();
   for (const [, r] of st?.routes || []) if (r[0]) byShort.set(r[0], r);
   const kinds = ['Trains', 'Buses'];
-  const got = await Promise.allSettled(kinds.map(kind => goGet(`ServiceataGlance/${kind}/All`)));
+  const got = await Promise.allSettled(kinds.map(kind => goGet(`ServiceataGlance/${kind}/All`, { ahead: 'list' })));
   for (const [i, kind] of kinds.entries()) {
     try {
       if (got[i].reason) throw got[i].reason;
@@ -147,7 +168,7 @@ export async function goVehicles(st) {
 
 // 某站下一班（Stop/NextService/{StopCode}）
 export async function goArrivals(stopCode, opt) {
-  const j = await goGet(`Stop/NextService/${encodeURIComponent(stopCode)}`, opt);
+  const j = await goGet(`Stop/NextService/${encodeURIComponent(stopCode)}`, { ...opt, ahead: 'stop' });
   return arr(j?.NextService?.Lines).map(l => {
     const sched = torontoToEpoch(l.ScheduledDepartureTime);
     const comp = torontoToEpoch(l.ComputedDepartureTime) || sched;
