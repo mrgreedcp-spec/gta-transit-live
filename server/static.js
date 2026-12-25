@@ -178,16 +178,26 @@ export function routeShapes(st, routeKey) {
   return res;
 }
 
-async function refresh(a) {
+// loadedSha：内存里这份缓存来自哪个 zip。新下载的一模一样就不再解析，只更新日期。
+async function refresh(a, loadedSha) {
   const dir = path.join(DATA, a.id);
   await mkdir(dir, { recursive: true });
   const zip = path.join(dir, 'feed.zip');
   const t0 = Date.now();
-  await downloadTo(a.staticUrl, zip);
+  const sha = await downloadTo(a.staticUrl, zip);
+  const saveMeta = downloadedAt => writeFile(path.join(dir, 'meta.json'), JSON.stringify({ v: CACHE_V, downloadedAt, url: a.staticUrl, sha }));
+  if (sha === loadedSha) {
+    const now = Date.now();
+    await saveMeta(now);
+    await rm(zip, { force: true });
+    store[a.id].downloadedAt = now;
+    console.log(`[static] ${a.id} 下载完成 ${((now - t0) / 1000).toFixed(1)}s，内容没变，沿用缓存`);
+    return;
+  }
   const j = await parseZip(zip);
   const downloadedAt = Date.now();
   await writeFile(path.join(dir, 'static.json'), JSON.stringify(j));
-  await writeFile(path.join(dir, 'meta.json'), JSON.stringify({ v: CACHE_V, downloadedAt, url: a.staticUrl }));
+  await saveMeta(downloadedAt);
   await rm(zip, { force: true }); // 解析完不再需要，避免占空间
   hydrate(a.id, j, downloadedAt);
   console.log(`[static] ${a.id} 下载+解析完成 ${((Date.now() - t0) / 1000).toFixed(1)}s，routes=${Object.keys(j.routes).length} stops=${j.stops.length} trips=${Object.keys(j.trips).length} shapes=${j.shapes.length}`);
@@ -197,18 +207,19 @@ const attempts = {};
 export async function loadStatic(a) {
   const dir = path.join(DATA, a.id);
   store[a.id] ??= { state: 'loading', routes: new Map(), stops: [], stopById: new Map(), trips: new Map(), shapes: [], routeShapeCache: new Map() };
-  let needDownload = true;
+  let needDownload = true, loadedSha;
   try {
     const meta = JSON.parse(await readFile(path.join(dir, 'meta.json'), 'utf8'));
     await stat(path.join(dir, 'static.json'));
     if (meta.v === CACHE_V) {
       hydrate(a.id, JSON.parse(await readFile(path.join(dir, 'static.json'), 'utf8')), meta.downloadedAt);
       needDownload = Date.now() - meta.downloadedAt > MAX_AGE_MS;
+      loadedSha = meta.sha; // 缓存成功载入后才算数；旧 meta 没有 sha，会正常解析一次
     }
   } catch { /* 没缓存 */ }
   if (!needDownload) return;
   try {
-    await refresh(a);
+    await refresh(a, loadedSha);
   } catch (e) {
     const s = store[a.id];
     s.error = errMsg(e);

@@ -64,7 +64,7 @@ export async function downloadOfficial(agency) {
   } catch (error) { await rm(directory,{recursive:true,force:true}); throw error; }
 }
 
-export async function importGtfs(client,{ agency,file,inputKind = 'local_file',retrievedAt = null,sourceModifiedAt = null }) {
+export async function importGtfs(client,{ agency,file,inputKind = 'local_file',retrievedAt = null,sourceModifiedAt = null,force = false }) {
   const source = sourceFor(agency), feedId = randomUUID();
   if (!['official_download','local_file'].includes(inputKind)) throw new GtfsError('Invalid import provenance.');
   if (inputKind === 'official_download' && !retrievedAt) throw new GtfsError('Official download needs an actual retrieval timestamp.');
@@ -82,6 +82,19 @@ export async function importGtfs(client,{ agency,file,inputKind = 'local_file',r
     archive = await openArchive(file);
     const sha = await fileHash(file);
     await client.query('BEGIN'); began = true;
+    if (!force) {
+      // Same bytes and same provenance as the active snapshot: keep it, move only its retrieval dates
+      // to this check, and drop this attempt's empty row. Changed source or licence text still imports.
+      const same = await client.query(`UPDATE gtfs_feeds f SET retrieved_at=n.retrieved_at,source_modified_at=n.source_modified_at
+        FROM gtfs_feeds n,gtfs_agencies a WHERE n.id=$1 AND a.id=n.agency_id AND f.id=a.active_feed_id AND f.content_sha256=$2
+        AND (f.input_kind,f.source_url,f.source_page_url,f.license_url,f.attribution)
+          =(n.input_kind,n.source_url,n.source_page_url,n.license_url,n.attribution) RETURNING f.id`,[feedId,sha]);
+      if (same.rows[0]) {
+        await client.query('DELETE FROM gtfs_feeds WHERE id=$1',[feedId]);
+        await client.query('COMMIT'); began = false;
+        return { feedId:same.rows[0].id,agency,inputKind,retrievedAt,unchanged:true };
+      }
+    }
     // Foreign keys enforce every route, service, trip and stop reference.
     for (const [name,[table,columns]] of Object.entries(TABLES)) {
       if (!archive.has(name)) continue;
@@ -160,11 +173,11 @@ function options(args) {
   const result = {};
   for (let i=0;i<args.length;i++) {
     const arg = args[i];
-    if (arg === '--download') result.download = true;
+    if (arg === '--download' || arg === '--force') result[arg.slice(2)] = true;
     else if (arg === '--agency' || arg === '--file') {
       if (!args[i+1] || args[i+1].startsWith('--')) throw new GtfsError(`Value required for ${arg}.`);
       result[arg.slice(2)] = args[++i];
-    } else throw new GtfsError(`Unknown option. Use --agency ttc|miway|go and exactly one of --download or --file <zip>.`);
+    } else throw new GtfsError(`Unknown option. Use --agency ttc|miway|go and exactly one of --download or --file <zip>, optionally --force.`);
   }
   sourceFor(result.agency);
   if (!!result.file === !!result.download) throw new GtfsError('Choose exactly one of --download and --file <zip>.');
@@ -180,7 +193,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     client = new pg.Client({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:10000});
     await client.connect();
     const result = await importGtfs(client,{ agency:args.agency,file:download?.file || args.file,
-      inputKind:download?.inputKind || 'local_file',retrievedAt:download?.retrievedAt,sourceModifiedAt:download?.sourceModifiedAt });
+      inputKind:download?.inputKind || 'local_file',retrievedAt:download?.retrievedAt,sourceModifiedAt:download?.sourceModifiedAt,force:args.force });
+    if (result.unchanged) console.error('Archive is identical to the active snapshot; nothing imported. Use --force to import it again.');
     console.log(JSON.stringify(result,null,2));
   } catch (error) {
     // Never print connection strings, tokens, upstream bodies or database row data.
