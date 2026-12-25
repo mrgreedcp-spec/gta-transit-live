@@ -87,7 +87,7 @@ async function apiVehicles(q, bboxStr) {
   return { now: now(), vehicles };
 }
 
-async function apiArrivals(agencyId, stopId, { limit = 20, maxWaitMs = 30000 } = {}) {
+async function apiArrivals(agencyId, stopId, { limit = 20, maxWaitMs = 5000, strict = false } = {}) {
   const a = byId[agencyId];
   if (!a) return [404, { error: 'unknown agency' }];
   const st = store[a.id];
@@ -98,11 +98,11 @@ async function apiArrivals(agencyId, stopId, { limit = 20, maxWaitMs = 30000 } =
     if (!goKey()) return [200, { now: t, stop, arrivals: [], note: 'GO 实时需要 API key（免费申请）。' }];
     try {
       const code = stop?.code || stopId;
-      const arrivals = (await goArrivals(code)).map(x => ({ ...x, routeColor: a.color, textColor: '#fff' })).filter(window)  .sort((x, y) => x.time - y.time).slice(0, limit);
+      const arrivals = (await goArrivals(code, { maxWaitMs, strict })).map(x => ({ ...x, routeColor: a.color, textColor: '#fff' })).filter(window)  .sort((x, y) => x.time - y.time).slice(0, limit);
       return [200, { now: t, stop, arrivals, note: '' }];
     } catch (e) { return [200, { now: t, stop, arrivals: [], note: `GO 接口错误：${e.message}` }]; }
   }
-  const s = await getFeed(a, 'tripUpdates', maxWaitMs);
+  const s = await getFeed(a, 'tripUpdates', maxWaitMs, { strict });
   const raw = arrivalsAt(s, stopId);
   if (raw == null) return [200, { now: t, stop, arrivals: [], note: `${a.name} 实时到站暂不可用：${s.error || (s.inflight ? '加载中' : '无数据')}` }];
   const arrivals = raw.filter(window).sort((x, y) => x.time - y.time).slice(0, limit).map(x => {
@@ -429,8 +429,8 @@ if (feedbackOn()) loadFeedback().catch(() => {});
 usePushAccounts(accountsOn);
 if (accountsOn && normalizeName(process.env.ADMIN_USER || '')) startGrowth().catch(e => console.warn('[growth] 启动失败', e.message));
 
-// 推送提醒：用和到站接口相同的逻辑取到站
-initPush(async (agency, stopId) => (await apiArrivals(agency, stopId, { limit: 15, maxWaitMs: 8000 }))[1].arrivals || [])
+// 推送提醒：用和到站接口相同的逻辑取到站；strict = 每次都等实时源，不用 GO 的旧数据
+initPush(async (agency, stopId) => (await apiArrivals(agency, stopId, { limit: 15, maxWaitMs: 8000, strict: true }))[1].arrivals || [])
   .catch(e => console.warn('[push] 初始化失败', e.message));
 
 // 后台加载静态 GTFS（并发 3）
