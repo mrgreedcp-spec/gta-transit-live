@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import { rename } from 'node:fs/promises';
 import { Readable } from 'node:stream';
@@ -15,8 +16,10 @@ export async function fetchBuffer(url, timeoutMs = 15000) {
 export async function downloadTo(url, dest, timeoutMs = 300000) {
   const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { 'user-agent': UA }, redirect: 'follow' });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  await pipeline(Readable.fromWeb(r.body), createWriteStream(dest + '.part'));
+  const hash = createHash('sha256'); // 边下边算，返回内容的 SHA-256
+  await pipeline(Readable.fromWeb(r.body), async function* (src) { for await (const c of src) { hash.update(c); yield c; } }, createWriteStream(dest + '.part'));
   await rename(dest + '.part', dest);
+  return hash.digest('hex');
 }
 
 export function errMsg(e) {

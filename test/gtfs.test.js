@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp,writeFile,readFile,rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp,writeFile,readFile,readdir,rm } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { openArchive,seconds,date,validateRow,LIMITS } from '../scripts/gtfs/parse.js';
@@ -8,6 +9,7 @@ import { sourceFor } from '../scripts/gtfs/sources.js';
 import { migrate } from '../scripts/gtfs/migrate.js';
 import { importGtfs } from '../scripts/gtfs/import.js';
 import { exportStatus } from '../scripts/gtfs/export-status.js';
+import { loadStatic,store } from '../server/static.js';
 
 // Tiny fictional feed. No fixture values are shipped as passenger information.
 function files(overrides = {}) {
@@ -96,6 +98,71 @@ test('unsafe ZIP paths, duplicate tables and excessive expansion are rejected',a
   await assert.rejects(openArchive(await fixture(t),{...LIMITS,expandedBytes:100}),/expanded size/);
 });
 
+// Live-map cache. A marker written into static.json survives only if the zip was not parsed again.
+async function liveCache(t) {
+  const id = `test-${process.pid}-${Math.random().toString(36).slice(2)}`, dir = path.join(import.meta.dirname,'..','data',id);
+  const file = name => path.join(dir,name), json = async name => JSON.parse(await readFile(file(name),'utf8'));
+  t.after(() => rm(dir,{recursive:true,force:true}));
+  let respond; t.mock.method(globalThis,'fetch',async () => respond());
+  t.mock.method(console,'log',() => {}); t.mock.method(console,'warn',() => {});
+  const cache = {
+    json, write:(name,value) => writeFile(file(name),typeof value === 'string' ? value : JSON.stringify(value)),
+    // One server start: empty memory, cache older than STATIC_MAX_AGE_DAYS.
+    start:async (body,status = 200) => {
+      respond = () => new Response(body,{status}); delete store[id];
+      await loadStatic({id,staticUrl:'https://example.invalid/feed.zip'});
+      return store[id];
+    },
+    age:async (change = {}) => { await cache.write('meta.json',{...await json('meta.json'),downloadedAt:1,...change}); },
+    mark:async () => { await cache.write('static.json',{...await json('static.json'),shapes:['marker']}); },
+    parsedAgain:async () => (await json('static.json')).shapes[0] !== 'marker',
+    leftovers:async () => (await readdir(dir)).sort(),
+  };
+  await cache.start(zip(Object.entries(files()))); await cache.mark(); await cache.age();
+  return cache;
+}
+const sameZip = () => zip(Object.entries(files()));
+
+test('live cache: an identical zip only moves the download date',async t => {
+  const cache = await liveCache(t), before = Date.now(), live = await cache.start(sameZip());
+  assert.equal(await cache.parsedAgain(),false);
+  assert.equal(live.state,'ready'); assert.equal(live.error,null); assert.deepEqual(live.shapes,['marker']);
+  const meta = await cache.json('meta.json');
+  assert.ok(meta.downloadedAt >= before); assert.equal(live.downloadedAt,meta.downloadedAt);
+  assert.equal(meta.sha,createHash('sha256').update(sameZip()).digest('hex'));
+  assert.deepEqual(await cache.leftovers(),['meta.json','static.json']);
+});
+test('live cache: a changed zip is parsed and its hash replaces the old one',async t => {
+  const cache = await liveCache(t);
+  const changed = zip(Object.entries(files({'routes.txt':files()['routes.txt'].replace('TEST','NEW')})));
+  const live = await cache.start(changed);
+  assert.equal(await cache.parsedAgain(),true); assert.equal(live.routes.get('r1')[0],'NEW');
+  assert.equal((await cache.json('meta.json')).sha,createHash('sha256').update(changed).digest('hex'));
+});
+test('live cache: old meta without a hash is refreshed once, then skipped',async t => {
+  const cache = await liveCache(t); await cache.age({sha:undefined});
+  await cache.start(sameZip()); assert.equal(await cache.parsedAgain(),true);
+  await cache.mark(); await cache.age();
+  await cache.start(sameZip()); assert.equal(await cache.parsedAgain(),false);
+});
+test('live cache: another cache version or a corrupt static.json is parsed again',async t => {
+  const cache = await liveCache(t); await cache.age({v:0});
+  await cache.start(sameZip()); assert.equal(await cache.parsedAgain(),true);
+  await cache.write('static.json','{"routes":{'); await cache.age();
+  assert.equal((await cache.start(sameZip())).trips.size,1);
+  assert.ok((await cache.json('static.json')).trips.t1);
+});
+test('live cache: a failed download keeps the cache, its hash and its date',async t => {
+  const cache = await liveCache(t), meta = await cache.json('meta.json');
+  const broken = () => new ReadableStream({start(c) { c.enqueue(new Uint8Array(sameZip().subarray(0,100))); c.error(new Error('connection lost')); }});
+  for (const [body,status] of [['',503],[broken(),200]]) {
+    const live = await cache.start(body,status);
+    assert.equal(live.state,'ready'); assert.ok(live.error); assert.equal(live.downloadedAt,1);
+    assert.deepEqual(await cache.json('meta.json'),meta); assert.equal(await cache.parsedAgain(),false);
+  }
+  await cache.start(sameZip()); assert.equal(await cache.parsedAgain(),false);
+});
+
 const testUrl = process.env.GTFS_TEST_DATABASE_URL;
 test('PostgreSQL import atomically retains the previous feed after an invalid replacement',{skip:!testUrl},async t => {
   const parsed = new URL(testUrl);
@@ -139,7 +206,12 @@ export async function verifyDatabase(t,client) {
   const backwards = files({'stop_times.txt':'trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint\nt1,24:10:00,24:10:00,s1,1,1\nt1,,,s1,2,0\nt1,24:05:00,24:05:00,s2,3,1\n'});
   await assert.rejects(importGtfs(client,{agency:'miway',file:await fixture(t,backwards)}),/out of sequence/);
   assert.equal((await client.query("SELECT active_feed_id FROM gtfs_agencies WHERE id='miway'")).rows[0].active_feed_id,first.feedId);
-  const second = await importGtfs(client,{agency:'miway',file:valid});
+  const same = await importGtfs(client,{agency:'miway',file:valid});
+  assert.equal(same.unchanged,true); assert.equal(same.feedId,first.feedId);
+  assert.deepEqual((await client.query("SELECT status,count(*)::int AS n FROM gtfs_feeds GROUP BY status ORDER BY status")).rows,[{status:'active',n:1},{status:'failed',n:2}]);
+  assert.equal((await client.query('SELECT count(*)::int AS n FROM gtfs_stop_times')).rows[0].n,2);
+  const second = await importGtfs(client,{agency:'miway',file:valid,force:true});
+  assert.equal(second.unchanged,undefined); assert.notEqual(second.feedId,first.feedId);
   assert.equal((await client.query("SELECT active_feed_id FROM gtfs_agencies WHERE id='miway'")).rows[0].active_feed_id,second.feedId);
   assert.equal((await client.query('SELECT status FROM gtfs_feeds WHERE id=$1',[first.feedId])).rows[0].status,'superseded');
   const output = path.join(path.dirname(valid),'status.json');
@@ -148,4 +220,27 @@ export async function verifyDatabase(t,client) {
   assert.equal(JSON.parse(await readFile(output,'utf8')).rows.find(row => row.agency_id === 'miway').status,'active');
   assert.equal(snapshot.rows.find(row => row.agency_id === 'ttc').status,'not_imported');
   assert.ok(!JSON.stringify(snapshot).includes('DATABASE_URL'));
+  await verifyUnchanged(t,client,valid);
+}
+
+// A skipped official download counts as a successful check in the public status.
+async function verifyUnchanged(t,client,file) {
+  const official = (day,more) => ({agency:'go',file,inputKind:'official_download',retrievedAt:`2026-12-${day}T08:00:00.000Z`,sourceModifiedAt:`2026-11-${day}T08:00:00.000Z`,...more});
+  const status = async () => (await client.query("SELECT * FROM gtfs_feed_status WHERE agency_id='go'")).rows[0];
+  const feeds = async () => (await client.query("SELECT count(*)::int AS n FROM gtfs_feeds WHERE agency_id='go'")).rows[0].n;
+  const first = await importGtfs(client,official('01')), before = await status();
+  const again = await importGtfs(client,official('09')), after = await status();
+  assert.equal(again.unchanged,true); assert.equal(again.feedId,first.feedId); assert.equal(await feeds(),1);
+  assert.equal(new Date(after.retrieved_at).toISOString(),'2026-12-09T08:00:00.000Z');
+  assert.equal(new Date(after.source_modified_at).toISOString(),'2026-11-09T08:00:00.000Z');
+  assert.deepEqual({...after,retrieved_at:0,source_modified_at:0},{...before,retrieved_at:0,source_modified_at:0});
+  // Another agency, other provenance, other licence text or other bytes: a normal import.
+  assert.equal((await importGtfs(client,{agency:'ttc',file})).unchanged,undefined);
+  assert.equal((await importGtfs(client,{agency:'go',file})).unchanged,undefined);
+  assert.equal((await importGtfs(client,official('10'))).unchanged,undefined);
+  await client.query("UPDATE gtfs_feeds SET attribution='old text' WHERE agency_id='go'");
+  assert.equal((await importGtfs(client,official('11'))).unchanged,undefined);
+  assert.equal((await importGtfs(client,official('12',{file:await fixture(t,files({'feed_info.txt':'feed_publisher_name,feed_publisher_url,feed_lang\nX,https://example.invalid,en\n'}))}))).unchanged,undefined);
+  assert.equal((await client.query("SELECT count(*)::int AS n FROM gtfs_feeds WHERE status='importing'")).rows[0].n,0);
+  assert.equal(await feeds(),5);
 }
