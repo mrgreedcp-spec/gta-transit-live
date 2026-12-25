@@ -20,7 +20,7 @@ const PUBLIC = /^\/(login|logout|register|healthz|manifest\.webmanifest|sw\.js|i
 // 管理员重置过密码、还没改的账号：只能用这几个接口（页面和静态文件照常加载，前端显示改密码表单）
 const MUST_OK = new Set(['/api/account/me', '/api/account/password', '/api/account/logout']);
 
-export function startAccounts() { if (accountsOn) initAccounts(); }
+export function startAccounts() { return accountsOn ? initAccounts() : null; }   // 第一次载入结束（成功或失败）时完成
 
 // ---------- 小工具（与 auth.js 的同名函数分开写，旧文件不动） ----------
 const isHttps = req => req.headers['x-forwarded-proto'] === 'https';

@@ -106,7 +106,7 @@ npm start
 - `npm run phone` 对同一网络的所有设备开放，公共 Wi-Fi 下不要用。`/api/go/raw/` 透传只允许本机访问。
 - 收藏按地址分开存：换了访问地址（IP 变化、改用 Tailscale）收藏不会跟过去。建议固定用 `.local` 地址。
 - 局域网 http 下没有离线缓存（service worker 需要 HTTPS）。想要 HTTPS + 在外面也能用：Mac 和手机都装 Tailscale 并登录，`npm start` 后运行 `tailscale serve --bg 8821`，手机用 Tailscale 给的 `https://…ts.net` 地址打开。
-- 改了前端文件后，把 `public/sw.js` 里的 `VERSION` 加 1。
+- 改了前端文件后，把 `public/sw.js` 里的 `VERSION` 加 1。页面先用本地缓存打开，所以改动在第二次刷新时才看到（或在开发者工具里勾选 Bypass for network）。
 
 ## 数据源
 

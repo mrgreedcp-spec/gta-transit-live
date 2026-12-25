@@ -10,6 +10,7 @@ mock.module('web-push', { namedExports: {
 mock.module(new URL('../server/kv.js', import.meta.url).href, { namedExports: {
   kvPersistent: true,
   kvGet: async k => (store.has(k) ? structuredClone(store.get(k)) : null),
+  kvMGet: async ks => ks.map(k => structuredClone(store.get(k) ?? null)),
   kvSet: async (k, v) => { store.set(k, structuredClone(v)); },
   kvDel: async k => { store.delete(k); },
 } });

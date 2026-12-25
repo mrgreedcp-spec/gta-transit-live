@@ -8,6 +8,7 @@ mock.module('web-push', { namedExports: { setVapidDetails() {}, generateVAPIDKey
 mock.module(new URL('../server/kv.js', import.meta.url).href, { namedExports: {
   kvPersistent: true,
   kvGet: async k => { if (fails > 0) { fails--; throw new Error('The operation was aborted due to timeout'); } return store.get(k) ?? null; },
+  kvMGet: async ks => { if (fails > 0) { fails--; throw new Error('The operation was aborted due to timeout'); } return ks.map(k => store.get(k) ?? null); },
   kvSet: async () => {}, kvDel: async () => {},
 } });
 process.env.VAPID_PUBLIC_KEY = 'p'; process.env.VAPID_PRIVATE_KEY = 'k';

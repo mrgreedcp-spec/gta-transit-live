@@ -14,6 +14,7 @@ import { accountsOn, accountsWanted, accountsWhyOff, startAccounts, sessionCooki
 import { feedbackOn, loadFeedback, addFeedback, feedbackList } from './feedback.js';
 import { logout, changePassword, getFavs, setFavs, isAdmin, renameUser, adminList, adminResetPassword, normalizeName } from './accounts.js';
 import { startGrowth, growthStats, adminAsset } from './growth.js';
+import { createFiles } from './files.js';
 import { createSeoGuide, markPrivateResponse, handleLivePage } from './seo-guide.js';
 
 async function readJson(req, limit = 16384) {
@@ -31,10 +32,7 @@ import { vehiclesAnswer } from './vehicles.js';
 const PORT = +process.env.PORT || 8821;
 const HOST = process.env.HOST || '127.0.0.1';
 const ROOT = path.resolve(import.meta.dirname, '..');
-const STATIC_DIRS = { '/leaflet/': path.join(ROOT, 'node_modules/leaflet/dist'), '/': path.join(ROOT, 'public') };
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml',
-  '.webmanifest': 'application/manifest+json', '.json': 'application/json', '.ico': 'image/x-icon' };
-const NO_CACHE = /(\.html|\.webmanifest|\/sw\.js)$/;
+const serveFile = await createFiles(ROOT);
 const now = () => Math.floor(Date.now() / 1000);
 const handleSeoGuide = await createSeoGuide();
 
@@ -76,7 +74,7 @@ async function sendVehicles(req, res, q) {
   res.end(body);
 }
 
-async function apiArrivals(agencyId, stopId, { limit = 20, maxWaitMs = 30000 } = {}) {
+async function apiArrivals(agencyId, stopId, { limit = 20, maxWaitMs = 5000, strict = false } = {}) {
   const a = byId[agencyId];
   if (!a) return [404, { error: 'unknown agency' }];
   const st = store[a.id];
@@ -87,11 +85,11 @@ async function apiArrivals(agencyId, stopId, { limit = 20, maxWaitMs = 30000 } =
     if (!goKey()) return [200, { now: t, stop, arrivals: [], note: 'GO 实时需要 API key（免费申请）。' }];
     try {
       const code = stop?.code || stopId;
-      const arrivals = (await goArrivals(code)).map(x => ({ ...x, routeColor: a.color, textColor: '#fff' })).filter(window)  .sort((x, y) => x.time - y.time).slice(0, limit);
+      const arrivals = (await goArrivals(code, { maxWaitMs, strict })).map(x => ({ ...x, routeColor: a.color, textColor: '#fff' })).filter(window)  .sort((x, y) => x.time - y.time).slice(0, limit);
       return [200, { now: t, stop, arrivals, note: '' }];
     } catch (e) { return [200, { now: t, stop, arrivals: [], note: `GO 接口错误：${e.message}` }]; }
   }
-  const s = await getFeed(a, 'tripUpdates', maxWaitMs);
+  const s = await getFeed(a, 'tripUpdates', maxWaitMs, { strict });
   const raw = arrivalsAt(s, stopId);
   if (raw == null) return [200, { now: t, stop, arrivals: [], note: `${a.name} 实时到站暂不可用：${s.error || (s.inflight ? '加载中' : '无数据')}` }];
   const arrivals = raw.filter(window).sort((x, y) => x.time - y.time).slice(0, limit).map(x => {
@@ -355,24 +353,6 @@ async function handleNotify(req, res) {
   } catch (e) { return send(res, e.code || 500, { error: e.message }); }
 }
 
-async function serveFile(url, res) {
-  for (const [prefix, dir] of Object.entries(STATIC_DIRS)) {
-    if (!url.pathname.startsWith(prefix)) continue;
-    let rel = decodeURIComponent(url.pathname.slice(prefix.length)) || 'index.html';
-    const file = path.join(dir, rel);
-    if (file !== dir && !file.startsWith(dir + path.sep)) break;
-    try {
-      const raw = await readFile(file);
-      const type = MIME[path.extname(file)] || 'application/octet-stream';
-      const headers = { 'content-type': type, ...(NO_CACHE.test(file) ? { 'cache-control': 'no-cache' } : {}) };
-      const buf = /text|javascript|json/.test(type) ? compress(res.req, headers, raw) : raw;
-      res.writeHead(200, headers);
-      return res.end(buf);
-    } catch { /* try next */ }
-  }
-  res.writeHead(404); res.end('not found');
-}
-
 // 增长仪表盘页面：文件在仓库 admin/ 目录，只给管理员；其他人和不存在的路径一样 404
 async function serveAdmin(url, res, req) {
   const f = adminAsset(url.pathname, req.user?.id);
@@ -413,17 +393,20 @@ http.createServer(async (req, res) => {
   console.log(`GO API key：${goKey() ? '已配置' : '未配置（GO 只显示静态站点）'}`);
 });
 
-startAccounts();
+const accountsLoad = startAccounts();
 if (feedbackOn()) loadFeedback().catch(() => {});
 usePushAccounts(accountsOn);
 if (accountsOn && normalizeName(process.env.ADMIN_USER || '')) startGrowth().catch(e => console.warn('[growth] 启动失败', e.message));
 
-// 推送提醒：用和到站接口相同的逻辑取到站
-initPush(async (agency, stopId) => (await apiArrivals(agency, stopId, { limit: 15, maxWaitMs: 8000 }))[1].arrivals || [])
+// 推送提醒：用和到站接口相同的逻辑取到站；strict = 每次都等实时源，不用 GO 的旧数据
+const pushLoad = initPush(async (agency, stopId) => (await apiArrivals(agency, stopId, { limit: 15, maxWaitMs: 8000, strict: true }))[1].arrivals || [])
   .catch(e => console.warn('[push] 初始化失败', e.message));
 
-// 后台加载静态 GTFS（并发 3）
+// 后台加载静态 GTFS（并发 3）。解析时刻表很吃 CPU，慢机器上会把 KV 请求拖到超时，所以先等账号和设备载入：
+// 第一次载入结束（成功或失败）就开始，最多等 3 秒；KV 不可用时时刻表照常加载
+const STATIC_WAIT_MS = 3000;
 (async () => {
+  await Promise.race([Promise.allSettled([accountsLoad, pushLoad]), new Promise(r => setTimeout(r, STATIC_WAIT_MS))]);
   const queue = AGENCIES.filter(a => a.enabled && a.staticUrl);
   await Promise.all(Array.from({ length: 3 }, async () => { while (queue.length) await loadStatic(queue.shift()); }));
   console.log('[static] 全部处理完毕');

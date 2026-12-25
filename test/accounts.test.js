@@ -7,6 +7,7 @@ const store = new Map(); let kvCalls = 0, failIndexWrite = false, slowIndex = fa
 mock.module(new URL('../server/kv.js', import.meta.url).href, { namedExports: {
   kvPersistent: true,
   kvGet: async k => { kvCalls++; return store.has(k) ? structuredClone(store.get(k)) : null; },
+  kvMGet: async ks => { kvCalls++; return ks.map(k => structuredClone(store.get(k) ?? null)); },
   kvSet: async (k, v) => {
     kvCalls++; if (failIndexWrite && k === 'acct:index') throw new Error('boom');
     v = structuredClone(v);
