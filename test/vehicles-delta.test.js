@@ -107,7 +107,7 @@ test('不带 since 的请求（旧前端、其他调用方）和原来一样；�
 
 test('没动的车几乎不占字节；离开视野的车会消失，回来的车会出现', async () => {
   for (const id of IDS) fleet[id] = Array.from({ length: 300 }, () => ({ ...newVeh(), ts: sec() })); // 没有自己时间的车会用整份数据的时间，每次都变
-  mock.timers.tick(15001);
+  mock.timers.tick(60000);   // 够久，一定取到新数据
   const answer = await boot(), list = [byId.ttc, byId.go], first = await answer(list, null, true, ''), a = read(first), all = plain(unpack(a.parts, []));
   assert.equal(all.length, 600);
   mock.timers.tick(15001);
@@ -123,7 +123,7 @@ test('没动的车几乎不占字节；离开视野的车会消失，回来的�
 test('同一个版本差别只压缩一次；每个机构最多留 5 个旧版本，更旧的发完整一份', async t => {
   for (const v of fleet.ttc) v.ts = null;
   const answer = await boot(), list = [byId.ttc], ids = [];
-  for (let i = 0; i < 7; i++) { ids.push(read(await answer(list, null, true, ids.at(-1) || '')).id); mock.timers.tick(15001); }
+  for (let i = 0; i < 7; i++) { ids.push(read(await answer(list, null, true, ids.at(-1) || '')).id); mock.timers.tick(60000); }
   await answer(list, null, true, '');
   const z = t.mock.method(zlib, 'deflateRawSync'), kepts = [];
   for (const id of ids) kepts.push(kept(read(await answer(list, null, true, id))) > 0);
