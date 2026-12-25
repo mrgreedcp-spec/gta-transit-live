@@ -1,7 +1,7 @@
 // 外壳缓存：缓存优先，打开时不等网络。一个构建一份缓存，全部文件齐了才启用，缺一个就继续用旧的。
 // 只管地图页和它的文件；/api/、登录页、公开指南和跨域（地图瓦片）不处理。
 // 改了前端文件就把 VERSION 加 1（反馈里带这个版本号）。
-const VERSION = 'v24';
+const VERSION = 'v25';
 const BUILD = '__BUILD__'; // 服务器发出本文件时填：全部外壳文件的内容哈希。忘了加 VERSION，浏览器也会发现更新
 const TAG = `${VERSION}-${BUILD}`, PRE = 'gta-shell-', CACHE = PRE + TAG;
 const PAGE = '/live';

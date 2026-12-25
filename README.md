@@ -139,7 +139,7 @@ npm start
 | 端点 | 说明 |
 |---|---|
 | `/api/status` | 每个机构的静态/实时状态 |
-| `/api/vehicles?agencies=miway,yrt&bbox=w,s,e,n` | 实时车辆（含 delaySec、routeColor、mode） |
+| `/api/vehicles?agencies=miway,yrt&bbox=w,s,e,n` | 实时车辆（含 delaySec、routeColor、mode）。网页另带 `since=`，只收和上一份的差别，格式见 server/vehicles-delta.js |
 | `/api/routes?agency=miway` | 线路表 |
 | `/api/stops/search?q=square` | 站点搜索（站名或站号） |
 | `/api/stops/near?lat=43.593&lon=-79.642&radius=800` | 附近站点（按距离） |

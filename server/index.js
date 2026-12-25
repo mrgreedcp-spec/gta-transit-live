@@ -69,7 +69,7 @@ async function apiStatus() {
 }
 
 async function sendVehicles(req, res, q) {
-  const { headers, body } = await vehiclesAnswer(pickAgencies(q.get('agencies')), q.get('bbox'), wantsGzip(req));
+  const { headers, body } = await vehiclesAnswer(pickAgencies(q.get('agencies')), q.get('bbox'), wantsGzip(req), q.get('since'));
   res.writeHead(200, headers);
   res.end(body);
 }

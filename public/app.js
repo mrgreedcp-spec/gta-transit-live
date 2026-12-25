@@ -215,6 +215,25 @@ function vehIcon(v, dc, b, sel = false) {
   });
 }
 
+// 服务器只发差别：r.parts 每个机构一份，格式见 server/vehicles-delta.js。old 是上一份的车辆，不改动它
+function unpackVehicles(parts, old) {
+  const NUM = ['lat', 'lon', 'bearing', 'ts', 'delaySec'], out = [];
+  for (const { a, u, k, l, n, d, x } of parts) {
+    const had = old.filter(v => v.agency === a), start = out.length;
+    let i = 0, j = 0, prev = {};
+    for (let q = 0; q < k.length; q += 2) for (let c = 0; c < k[q + 1]; c++, i++) {
+      const fresh = k[q] < 0, base = fresh ? prev : had[k[q] + c];
+      const v = fresh ? { agency: a, id: n[0][j], label: n[1][j] === 0 ? n[0][j] : n[1][j], tripId: n[2][j], ...l[n[3][j++]] } : { ...base };
+      NUM.forEach((f, m) => { const b = base[f] ?? 0, s = d[m][i]; v[f] = s === null ? null : s && u[m] ? (Math.round(b * u[m]) + s) / u[m] : b + s; });
+      if (fresh) prev = { ...v };
+      out.push(v);
+    }
+    for (const [row, fix] of x) Object.assign(out[start + row], fix);
+  }
+  return out;
+}
+
+let vehBase = null; // 手上这份车辆 { id: 服务器给的编号, list }，下次请求带上 id，服务器据此只发差别
 let vehReq = null; // 正在等的车辆请求 { url, ctl, done }。最多一个：范围没变就共用，变了就取消旧的，旧结果不会盖掉新的
 function dropVehicles() { vehReq?.ctl.abort(); vehReq = null; }
 async function loadVehicles() {
@@ -223,22 +242,25 @@ async function loadVehicles() {
   // 低缩放看全区；放大后只取视野附近，省流量
   const b = map.getBounds().pad(0.5);
   const bbox = map.getZoom() >= 12 ? `&bbox=${[b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map(x => x.toFixed(4)).join(',')}` : '';
-  const url = `/api/vehicles?agencies=${ids}${bbox}`;
+  const base = vehBase, url = `/api/vehicles?agencies=${ids}${bbox}&since=${encodeURIComponent(base?.id || '')}`;
   if (vehReq?.url !== url) {
     dropVehicles();
     const mine = vehReq = { url, ctl: new AbortController() };
-    mine.done = api(url, { wait: POLL_WAIT_MS, ctl: mine.ctl }).then(r => { if (vehReq === mine) applyVehicles(r); })
+    mine.done = api(url, { wait: POLL_WAIT_MS, ctl: mine.ctl }).then(r => { if (vehReq === mine) applyVehicles(r, base?.list || []); })
       .catch(e => { if (vehReq === mine) throw e; }) // 被新请求取代：不算出错
       .then(() => { if (vehReq !== mine) return vehReq?.done; }) // 结果以新请求为准
       .finally(() => { if (vehReq === mine) vehReq = null; });
   }
   return vehReq.done;
 }
-function applyVehicles(r) {
+function applyVehicles(r, old) {
+  vehBase = null; // 万一还原出错，下次就要完整的
+  const list = r.parts ? unpackVehicles(r.parts, old) : r.vehicles; // 服务器比前端旧时没有 parts 和 id，给的就是完整列表
+  vehBase = { id: r.id, list };
   serverNow = r.now;
-  lastVehicles = r.vehicles;
-  updateMotion(r.vehicles);
-  if (selected) { const nv = r.vehicles.find(v => vkey(v) === selected.key); if (nv) selected.v = nv; }
+  lastVehicles = list;
+  updateMotion(list);
+  if (selected) { const nv = list.find(v => vkey(v) === selected.key); if (nv) selected.v = nv; }
   renderVehicles();
   renderChips();
   if (selected?.follow) followPan();
