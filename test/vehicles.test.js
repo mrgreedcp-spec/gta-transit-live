@@ -81,7 +81,10 @@ async function same(what, sets = SETS.filter((_, i) => i % 7 === 0)) {   // 含�
   for (const ids of sets) for (const bbox of BOXES) for (const gzip of [true, false]) assert.equal(await ask(ids, bbox, gzip), await uncached(ids, bbox), `${what} [${ids}] bbox=${bbox}`);
 }
 const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); };
-const expire = () => mock.timers.tick(15001);
+// 让全部数据过期。分两步走：如果有排好的后台刷新（提前刷新的 PR），先让它跑完，再等它的结果也过期
+const expire = async () => { mock.timers.tick(17001); await flush(); mock.timers.tick(22001); };
+// 过期后可以先给旧数据、同时在后台拉新的，所以问两次，看第二次
+const askNew = async ids => { await ask(ids); await flush(); return ask(ids); };
 
 test('64 种机构组合 × 9 种 bbox：和逐次生成逐字节相同', async () => {
   await same('首次', SETS);
@@ -92,8 +95,8 @@ test('64 种机构组合 × 9 种 bbox：和逐次生成逐字节相同', async 
 test('任何一份数据变了，下一次回答就跟着变', async () => {
   for (const kind of KINDS) {
     const before = JSON.parse(await ask(ALL)).vehicles;
-    expire(); ver[kind]++;
-    const text = await ask(ALL);
+    await expire(); ver[kind]++;
+    const text = await askNew(ALL);
     assert.equal(text, await uncached(ALL), kind);
     assert.notDeepEqual(JSON.parse(text).vehicles.map(v => [v.lat, v.delaySec]), before.map(v => [v.lat, v.delaySec]), kind);
   }
@@ -108,18 +111,18 @@ test('任何一份数据变了，下一次回答就跟着变', async () => {
 test('各份数据过期时间不同：只有一份先更新，几秒前刚算好的结果也要重算', async () => {
   const pull = { vehicles: () => getFeed(byId.ttc, 'vehicles'), trips: () => getFeed(byId.ttc, 'tripUpdates'), Trains: () => goGet('ServiceataGlance/Trains/All'), Buses: () => goGet('ServiceataGlance/Buses/All') };
   for (const kind of KINDS) {
-    expire(); await pull[kind]();        // 这一份先取
+    await expire(); await pull[kind]();        // 这一份先取
     mock.timers.tick(8000);
     const before = await ask(ALL);       // 8 秒后取其余几份，算好
     ver[kind]++; mock.timers.tick(7001); // 只有先取的那份过期
-    const text = await ask(ALL);
+    const text = await askNew(ALL);
     assert.equal(text, await uncached(ALL), kind);
     assert.notEqual(text.slice(text.indexOf(',')), before.slice(before.indexOf(',')), kind);
   }
 });
 
 test('now 每次都是当前时间，车辆部分不重新压缩', async t => {
-  expire();
+  await expire();
   const a = await ask(ALL), z = t.mock.method(zlib, 'deflateRawSync');
   mock.timers.tick(7000);
   const b = await ask(ALL);
@@ -130,7 +133,7 @@ test('now 每次都是当前时间，车辆部分不重新压缩', async t => {
 });
 
 test('刷新时同时来 60 个请求：每个源只取一次，每个机构只压缩一次，回答都对', async t => {
-  expire(); for (const k of KINDS) ver[k]++;
+  await expire(); for (const k of KINDS) ver[k]++;
   fetched = [];
   const z = t.mock.method(zlib, 'deflateRawSync'), json = t.mock.method(JSON, 'stringify');
   const got = await Promise.all(Array.from({ length: 60 }, (_, i) => vehiclesAnswer((i % 2 ? ALL : SETS[i]).map(id => byId[id]), null, true)));
@@ -143,18 +146,17 @@ test('刷新时同时来 60 个请求：每个源只取一次，每个机构只�
 
 test('源失败、只有 GO 一半失败、延误慢：和逐次生成相同，恢复后用新数据', async () => {
   for (const bad of [['vehicles'], ['trips'], ['Trains'], ['Buses'], ['Trains', 'Buses'], ['ttc', 'go'], KINDS]) {
-    expire(); for (const k of KINDS) ver[k]++;
+    await expire(); for (const k of KINDS) ver[k]++;
     for (const k of bad) fail.add(k);
     await same('失败 ' + bad);
     const st = goStatus(); await uncached(['go']); assert.deepEqual(goStatus(), st);
-    fail.clear(); expire(); for (const k of KINDS) ver[k]++;
-    await ask(ALL); await flush();   // 先触发重试并等它完成
-    const text = await ask(ALL);
+    fail.clear(); await expire(); for (const k of KINDS) ver[k]++;
+    const text = await askNew(ALL);   // 先触发重试并等它完成
     assert.equal(text, await uncached(ALL), '恢复 ' + bad);
     assert.equal(JSON.parse(text).vehicles.length, 289);
     assert.equal(goStatus().count, 24);
   }
-  expire(); ver.vehicles++; hang.add('trips');   // 延误源不回应：1.5 秒后用旧延误
+  await expire(); ver.vehicles++; hang.add('trips');   // 延误源不回应：1.5 秒后用旧延误
   const p = ask(['ttc', 'yrt']); await flush();
   mock.timers.tick(1500);
   const v = JSON.parse(await p).vehicles;
@@ -163,7 +165,7 @@ test('源失败、只有 GO 一半失败、延误慢：和逐次生成相同，�
 });
 
 test('数据没变也最多用 15 秒：以后按时间过滤车辆时不会留下过期的车', async t => {
-  hang.clear(); fail.add('miway'); expire();
+  hang.clear(); fail.add('miway'); await expire();
   await ask(['miway']);
   const z = t.mock.method(zlib, 'deflateRawSync');
   mock.timers.tick(14000); await ask(['miway']); assert.equal(z.mock.callCount(), 0);
