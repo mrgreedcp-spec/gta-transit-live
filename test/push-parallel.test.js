@@ -26,6 +26,7 @@ const kvOp = async (op, k, apply) => { writes.push([op, k]); await flush(kvDelay
 mock.module(new URL('../server/kv.js', import.meta.url).href, { namedExports: {
   kvPersistent: true,
   kvGet: async k => (store.has(k) ? structuredClone(store.get(k)) : null),
+  kvMGet: async ks => ks.map(k => structuredClone(store.get(k) ?? null)),   // 启动批量载入（PR 2）会用到；现在没人调用
   kvSet: (k, v) => { const copy = structuredClone(v); return kvOp('set', k, () => store.set(k, copy)); },
   kvDel: k => kvOp('del', k, () => store.delete(k)),
 } });
