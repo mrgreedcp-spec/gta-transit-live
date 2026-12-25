@@ -5,7 +5,8 @@ const DOM_LIMIT = 250;          // 视野内车辆超过这个数，改用 canva
 const BUS_ZOOM = 12;            // 「缩小时只显示火车」开启时，公交从这一级开始显示
 const STOP_ZOOM = 15;           // 站点图层从这一级开始显示
 const TWEEN_MS = REFRESH_MS;    // 车辆平滑移动：两次刷新之间线性补间
-const DOM_STEP_MS = 50, CV_STEP_MS = 250; // 动画步长：DOM 车标 20 帧/秒，canvas 圆点 4 帧/秒
+const DOM_STEP_MS = 50, CV_STEP_MS = 250; // 动画最短步长：DOM 车标 20 帧/秒，canvas 圆点 4 帧/秒
+const STEP_MPS = 15;            // 按这个车速（米/秒）算步长：每步约走半个像素
 const MAX_TWEEN_M = 1500;       // 一次位移超过这个距离就直接跳过去（换班、数据跳变）
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -89,9 +90,13 @@ function visibleVehicles() {
 
 // ---------- 平滑移动 ----------
 const motion = new Map(); // key -> { fLat, fLon, tLat, tLon, t0, dur, at }
-let activeUntil = 0, settled = true, lastDom = 0, lastCv = 0, rafOn = false;
-// 只在有车在补间时跑逐帧循环；车都停稳就停下，手机更省电
-const kickAnim = () => { if (!rafOn) { rafOn = true; requestAnimationFrame(animateFrame); } };
+let activeUntil = 0, settled = true, lastCv = 0, animTimer = 0;
+// Leaflet 把车标位置取整到像素，缩得越小车越慢，步子太密只会重复画同一个像素
+const stepMs = zoom => Math.max(DOM_STEP_MS, 500 * 156543 * Math.cos(43.7 * Math.PI / 180) / 2 ** zoom / STEP_MPS);
+// 跟随时地图逐帧平移，车标保持最短步长，免得相对地图抖动
+const animStep = () => selected?.follow ? DOM_STEP_MS : stepMs(map.getZoom());
+// 只在有车在补间、页面可见时用定时器走步；车都停稳就停下，手机更省电
+const kickAnim = (wait = animStep()) => { clearTimeout(animTimer); if (!settled && !document.hidden) animTimer = setTimeout(animateFrame, wait); };
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 function posOf(key, v, now = performance.now()) {
@@ -120,22 +125,25 @@ function updateMotion(vehicles) {
   if (!settled) kickAnim();
 }
 
-function animateFrame(now) {
-  if (map._animatingZoom) { requestAnimationFrame(animateFrame); return; }
-  const live = now <= activeUntil;
-  if (!live && settled) { rafOn = false; return; }
-  requestAnimationFrame(animateFrame);
-  const domStep = !live || now - lastDom >= DOM_STEP_MS, cvStep = !live || now - lastCv >= CV_STEP_MS;
-  if (!domStep && !cvStep) return;
-  if (domStep) lastDom = now;
+function animateFrame(zoomEvent) {
+  if (settled || document.hidden) return;
+  if (map._animatingZoom) { kickAnim(DOM_STEP_MS); return; }
+  const now = performance.now(), live = now < activeUntil, step = animStep();
+  const exact = zoomEvent || !live; // 缩放开始、补间结束：不管像素变没变，都写入精确位置
+  const cvStep = exact || now - lastCv >= CV_STEP_MS - step / 2; // 圆点跟着最接近 250ms 的那一步走
   if (cvStep) lastCv = now;
   for (const [key, rec] of markers) {
-    if (rec.kind === 'cv' ? !cvStep : !domStep) continue;
-    const e = motion.get(key);
-    if (e?.dur) rec.m.setLatLng(posOf(key, rec.v, now));
+    if (rec.kind === 'cv' && !cvStep) continue;
+    if (!motion.get(key)?.dur) continue;
+    const pos = posOf(key, rec.v, now);
+    if (exact || !map.latLngToLayerPoint(pos).equals(map.latLngToLayerPoint(rec.m.getLatLng()))) rec.m.setLatLng(pos); // 像素没变就不动
   }
   settled = !live;
+  kickAnim(Math.min(step, Math.max(0, activeUntil - now))); // 最后一步正好落在补间终点
 }
+map.on('zoomstart', animateFrame); // 放大前先对准，否则缩小时攒下的不到 1 像素的偏差会被放大
+map.on('zoomend', () => kickAnim()); // 换了缩放级别，步长要重算
+document.addEventListener('visibilitychange', () => kickAnim(0)); // 切到后台停下，回来马上补上位置
 
 function bearingOf(v, key) {
   if (v.bearing != null) return v.bearing;
@@ -369,6 +377,8 @@ for (const [id, m] of [['modeRail', 'rail'], ['modeMetro', 'metro'], ['modeBus',
   $('#' + id).onchange = e => { e.target.checked ? enabledModes.add(m) : enabledModes.delete(m); ls.set('modes', [...enabledModes]); renderVehicles(); };
 }
 
+const routeOrder = new Intl.Collator('en', { numeric: true }); // 共用一个；带选项的 localeCompare 每次调用都很慢
+let chipHtml = null;
 function renderChips() {
   if ($('#filterPanel').hidden) return;
   const groups = new Map(); // agency -> Map(routeShort -> v)
@@ -378,7 +388,7 @@ function renderChips() {
     if (!g.has(v.routeShort)) g.set(v.routeShort, v);
   }
   const html = agencies.filter(a => groups.has(a.id)).map(a => {
-    const routes = [...groups.get(a.id).values()].sort((x, y) => String(x.routeShort).localeCompare(String(y.routeShort), 'en', { numeric: true }));
+    const routes = [...groups.get(a.id).values()].sort((x, y) => routeOrder.compare(String(x.routeShort), String(y.routeShort)));
     return `<div class="chip-group"><h4><span><span class="tag" style="background:${a.color}">${esc(a.name)}</span> ${routes.length} 条线在跑</span>
       <span><button class="link-btn" data-all="${a.id}" data-on="1">全选</button> <button class="link-btn" data-all="${a.id}" data-on="0">全不选</button></span></h4>
       <div class="chips">${routes.map(v => {
@@ -386,6 +396,8 @@ function renderChips() {
         return `<button class="chip ${hiddenRoutes.has(k) ? 'off' : ''}" data-route="${esc(k)}" style="background:${v.routeColor};color:${v.textColor}">${esc(v.routeShort)}</button>`;
       }).join('')}</div></div>`;
   }).join('');
+  if (html === chipHtml) return; // 线路没变就不重建 DOM
+  chipHtml = html;
   $('#routeChips').innerHTML = html || '<div class="hint">暂无在跑的车辆。</div>';
 }
 $('#routeChips').addEventListener('click', e => {
