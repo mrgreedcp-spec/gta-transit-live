@@ -11,6 +11,7 @@ mock.module('web-push', { namedExports: {
 mock.module(new URL('../server/kv.js', import.meta.url).href, { namedExports: {
   kvPersistent: true,
   kvGet: async k => { kvCalls++; return store.has(k) ? structuredClone(store.get(k)) : null; },
+  kvMGet: async ks => { kvCalls++; return ks.map(k => structuredClone(store.get(k) ?? null)); },
   kvSet: async (k, v) => {
     kvCalls++; if (failUserWrite && k.startsWith('acct:user:')) throw new Error('boom');
     v = structuredClone(v);

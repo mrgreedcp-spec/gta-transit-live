@@ -6,6 +6,7 @@ const store = new Map(); let kvCalls = 0, failGet = false, failSet = 0;
 mock.module(new URL('../server/kv.js', import.meta.url).href, { namedExports: {
   kvPersistent: true,
   kvGet: async k => { kvCalls++; if (failGet && k.startsWith('acct:seen')) throw new Error('down'); return store.has(k) ? structuredClone(store.get(k)) : null; },
+  kvMGet: async ks => { kvCalls++; return ks.map(k => structuredClone(store.get(k) ?? null)); },
   kvSet: async (k, v) => { kvCalls++; if (failSet > 0 && k.startsWith('acct:seen')) { failSet--; throw new Error('down'); } store.set(k, structuredClone(v)); },
   kvDel: async k => { kvCalls++; store.delete(k); },
 } });

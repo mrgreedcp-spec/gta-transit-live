@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import * as webpush from 'web-push';
-import { kvGet, kvSet, kvDel, kvPersistent } from './kv.js';
+import { kvGet, kvMGet, kvSet, kvDel, kvPersistent } from './kv.js';
 import { digestDue, digestLastCall, buildDigest, cleanDigest } from './digest.js';
 import { getData, updateData, uidByName, acctState, sessionAlive } from './accounts.js';
 
@@ -51,7 +51,8 @@ export const RETRY_MS = 30000;
 async function loadDevices() {
   try {
     const ids = (await kvGet('push:index')) || [];
-    for (const id of ids) { const d = await kvGet('push:dev:' + id); if (d) devices.set(id, d); }
+    const vals = await kvMGet(ids.map(id => 'push:dev:' + id));   // 全部读到才改内存；读索引之后被删的设备是 null，跳过
+    ids.forEach((id, i) => { if (vals[i]) devices.set(id, vals[i]); });
     ready = true;
     pushState.enabled = true; pushState.reason = '';
     console.log(`[push] 已启用，设备 ${devices.size} 台`);

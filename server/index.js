@@ -424,17 +424,20 @@ http.createServer(async (req, res) => {
   console.log(`GO API key：${goKey() ? '已配置' : '未配置（GO 只显示静态站点）'}`);
 });
 
-startAccounts();
+const accountsLoad = startAccounts();
 if (feedbackOn()) loadFeedback().catch(() => {});
 usePushAccounts(accountsOn);
 if (accountsOn && normalizeName(process.env.ADMIN_USER || '')) startGrowth().catch(e => console.warn('[growth] 启动失败', e.message));
 
 // 推送提醒：用和到站接口相同的逻辑取到站
-initPush(async (agency, stopId) => (await apiArrivals(agency, stopId, { limit: 15, maxWaitMs: 8000 }))[1].arrivals || [])
+const pushLoad = initPush(async (agency, stopId) => (await apiArrivals(agency, stopId, { limit: 15, maxWaitMs: 8000 }))[1].arrivals || [])
   .catch(e => console.warn('[push] 初始化失败', e.message));
 
-// 后台加载静态 GTFS（并发 3）
+// 后台加载静态 GTFS（并发 3）。解析时刻表很吃 CPU，慢机器上会把 KV 请求拖到超时，所以先等账号和设备载入：
+// 第一次载入结束（成功或失败）就开始，最多等 3 秒；KV 不可用时时刻表照常加载
+const STATIC_WAIT_MS = 3000;
 (async () => {
+  await Promise.race([Promise.allSettled([accountsLoad, pushLoad]), new Promise(r => setTimeout(r, STATIC_WAIT_MS))]);
   const queue = AGENCIES.filter(a => a.enabled && a.staticUrl);
   await Promise.all(Array.from({ length: 3 }, async () => { while (queue.length) await loadStatic(queue.shift()); }));
   console.log('[static] 全部处理完毕');
