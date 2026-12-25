@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
+import { packVehicles } from '../server/vehicles-delta.js';
 
 const source = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
 const settle = async () => { for (let i = 0; i < 30; i++) await null; await new Promise(r => setImmediate(r)); for (let i = 0; i < 30; i++) await null; };
@@ -171,4 +172,61 @@ test('user actions have no time limit and survive ticks and a return to the tab'
   t.run('favs.push({ agency: "ttc", id: "2" }); pushFavs().catch(() => {})');
   await t.pass(60000); await t.show(true); await t.show(false); await t.pass(60000);
   for (const u of ['/api/plan', '/api/geocode', '/api/stops/search', '/api/favs']) assert.equal(t.open(u).length, 1, u);
+});
+
+// 只发差别：since = 手上那份的编号。list、old 用 veh() 的写法
+const delta = (id, old, ...ids) => ({ now: 1, id, parts: [packVehicles('ttc', old, veh(...ids).vehicles)] });
+const since = q => new URL(q.url, 'http://x').searchParams.get('since');
+
+test('deltas: the next request names the last answer that was drawn, whatever happened in between', async () => {
+  const t = await boot();
+  assert.equal(since(t.vehicles()[0]), '');
+  t.vehicles()[0].ok(delta('A', [], 'a', 'b', 'c')); await settle();
+  assert.equal(t.shown(), 'a,b,c');
+  const have = veh('a', 'b', 'c').vehicles;
+  await t.pass(20000);
+  assert.equal(since(t.vehicles()[0]), 'A');
+  t.vehicles()[0].fail(); await settle();                      // 丢了一次
+  await t.pass(5000);
+  assert.equal(since(t.vehicles()[0]), 'A');
+  const late = t.vehicles()[0];
+  await t.view(14, 1);                                         // 换视野，上一个请求作废
+  assert.equal(since(t.vehicles()[0]), 'A');
+  t.vehicles()[0].ok(delta('C', have, 'c', 'd', 'a')); await settle();
+  late.ok(delta('B', have, 'b')); await settle();
+  assert.equal(t.shown(), 'c,d,a');                            // b 离开了，d 是新的
+  await t.pass(20000);
+  assert.equal(since(t.vehicles()[0]), 'C');
+  t.run('enabled.clear(); loadVehicles()'); await settle();
+  assert.equal(t.shown(), '');
+  t.run('enabled.add("ttc"); loadVehicles()'); await settle(); // 全关再打开：手上那份和编号还是一对
+  t.vehicles()[0].ok(delta('D', veh('c', 'd', 'a').vehicles, 'a', 'e')); await settle();
+  assert.equal(t.shown(), 'a,e');
+});
+
+test('older server without deltas: full answers keep working, also when it changes in between', async () => {
+  const t = await boot();
+  t.vehicles()[0].ok(veh('a', 'b')); await settle();
+  assert.equal(t.shown(), 'a,b');
+  await t.pass(20000);
+  assert.equal(since(t.vehicles()[0]), '');
+  t.vehicles()[0].ok(delta('A', [], 'c')); await settle();     // 服务器升级
+  await t.pass(20000);
+  assert.equal(since(t.vehicles()[0]), 'A');
+  t.vehicles()[0].ok(veh('d')); await settle();                // 服务器退回旧版：忽略 since，给完整列表
+  assert.equal(t.shown(), 'd');
+  await t.pass(20000);
+  assert.equal(since(t.vehicles()[0]), '');
+});
+
+test('an answer that cannot be rebuilt keeps the old map and asks for everything next time', async () => {
+  const t = await boot();
+  t.vehicles()[0].ok(delta('A', [], 'a')); await settle();
+  await t.pass(20000);
+  t.vehicles()[0].ok(delta('B', veh('x', 'y', 'z').vehicles, 'z')); await settle(); // 指向手上没有的车
+  assert.equal(t.shown(), 'a');
+  await t.pass(20000);
+  assert.equal(since(t.vehicles()[0]), '');
+  t.vehicles()[0].ok(delta('C', [], 'z')); await settle();
+  assert.equal(t.shown(), 'z');
 });
